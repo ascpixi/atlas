@@ -1,0 +1,92 @@
+{
+    // Use IntelliSense to learn about possible attributes.
+    // Hover to view descriptions of existing attributes.
+    // For more information, visit: https://go.microsoft.com/fwlink/?linkid=830387
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "type": "lldb",
+            "request": "launch",
+            "name": "Debug executable 'atlas-sync-backfill'",
+            "env": {
+                "ATLAS_DB_URL": "${input:dbUrl}"
+            },
+            "cargo": {
+                "args": [
+                    "build",
+                    "--bin=atlas-sync-backfill",
+                    "--package=atlas-sync-backfill"
+                ],
+                "filter": {
+                    "name": "atlas-sync-backfill",
+                    "kind": "bin"
+                }
+            },
+            "args": [],
+            "cwd": "${workspaceFolder}"
+        },
+        {
+            "type": "lldb",
+            "request": "launch",
+            "name": "Debug unit tests in executable 'atlas-sync-backfill'",
+            "cargo": {
+                "args": [
+                    "test",
+                    "--no-run",
+                    "--bin=atlas-sync-backfill",
+                    "--package=atlas-sync-backfill"
+                ],
+                "filter": {
+                    "name": "atlas-sync-backfill",
+                    "kind": "bin"
+                }
+            },
+            "args": [],
+            "cwd": "${workspaceFolder}"
+        },
+        {
+            "type": "lldb",
+            "request": "launch",
+            "name": "Debug executable 'atlas-sync'",
+            "cargo": {
+                "args": [
+                    "build",
+                    "--bin=atlas-sync",
+                    "--package=atlas-sync"
+                ],
+                "filter": {
+                    "name": "atlas-sync",
+                    "kind": "bin"
+                }
+            },
+            "args": [],
+            "cwd": "${workspaceFolder}"
+        },
+        {
+            "type": "lldb",
+            "request": "launch",
+            "name": "Debug unit tests in executable 'atlas-sync'",
+            "cargo": {
+                "args": [
+                    "test",
+                    "--no-run",
+                    "--bin=atlas-sync",
+                    "--package=atlas-sync"
+                ],
+                "filter": {
+                    "name": "atlas-sync",
+                    "kind": "bin"
+                }
+            },
+            "args": [],
+            "cwd": "${workspaceFolder}"
+        }
+    ],
+    "inputs": [
+        {
+            "type": "promptString",
+            "description": "Provide the PostgreSQL database URL",
+            "id": "dbUrl"
+        }
+    ]
+}
