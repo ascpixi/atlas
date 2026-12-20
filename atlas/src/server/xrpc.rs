@@ -1,7 +1,8 @@
 use std::sync::Arc;
 
 use axum::extract::{Query, State};
-use axum::http::StatusCode;
+use axum::http::header::AUTHORIZATION;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -18,13 +19,16 @@ use super::state::{AppState, Session};
 const DEFAULT_PAGE_SIZE: usize = 50;
 const MAX_PAGE_SIZE: usize = 100;
 
+const GET_FEED_SKELETON: &str = "app.bsky.feed.getFeedSkeleton";
+const SEND_INTERACTIONS: &str = "app.bsky.feed.sendInteractions";
+
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/", get("This is Atlas, a personalized Bluesky feed!"))
         .route("/.well-known/did.json", get(did_document))
         .route("/xrpc/app.bsky.feed.describeFeedGenerator", get(describe_feed_generator))
-        .route("/xrpc/app.bsky.feed.getFeedSkeleton", get(get_feed_skeleton))
-        .route("/xrpc/app.bsky.feed.sendInteractions", post(send_interactions))
+        .route(&format!("/xrpc/{GET_FEED_SKELETON}"), get(get_feed_skeleton))
+        .route(&format!("/xrpc/{SEND_INTERACTIONS}"), post(send_interactions))
         .with_state(state)
 }
 
@@ -32,6 +36,12 @@ struct XrpcError {
     status: StatusCode,
     name: &'static str,
     message: String
+}
+
+impl XrpcError {
+    fn authentication_required(message: String) -> XrpcError {
+        XrpcError { status: StatusCode::UNAUTHORIZED, name: "AuthenticationRequired", message }
+    }
 }
 
 impl IntoResponse for XrpcError {
@@ -46,10 +56,28 @@ impl AppState {
         format!("did:web:{}", self.hostname)
     }
 
-    /// Returns the DID of the viewer, or `None` if they're logged out. We can't verify who sent a request
-    /// yet, so without `--dev`, everyone is treated as if they were logged out.
-    fn identify(&self, dev_viewer: Option<String>) -> Option<String> {
-        dev_viewer.filter(|_| self.dev)
+    /// Returns the DID of the viewer, or `None` if they're logged out.
+    async fn identify(
+        &self,
+        headers: &HeaderMap,
+        dev_viewer: Option<String>,
+        method: &str
+    ) -> Result<Option<String>, XrpcError> {
+        let Some(authorization) = headers.get(AUTHORIZATION) else {
+            return Ok(dev_viewer.filter(|_| self.dev));
+        };
+
+        let token = authorization
+            .to_str()
+            .ok()
+            .and_then(|value| value.strip_prefix("Bearer "))
+            .ok_or_else(|| XrpcError::authentication_required("A bearer token is required.".to_string()))?;
+
+        self.verifier
+            .verify(&self.client, token, &self.service_did(), method)
+            .await
+            .map(Some)
+            .map_err(|err| XrpcError::authentication_required(format!("{err:#}")))
     }
 }
 
@@ -107,6 +135,7 @@ fn parse_cursor(cursor: &str) -> Option<(&str, usize)> {
 
 async fn get_feed_skeleton(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Query(params): Query<FeedParams>
 ) -> Result<Json<FeedSkeleton>, XrpcError> {
     if params.feed != state.feed_uri {
@@ -117,7 +146,7 @@ async fn get_feed_skeleton(
         });
     }
 
-    let viewer = state.identify(params.viewer);
+    let viewer = state.identify(&headers, params.viewer, GET_FEED_SKELETON).await?;
     if let Some(did) = &viewer {
         state.ensure_subscriber(did).await;
     }
@@ -207,16 +236,14 @@ struct InteractionInput {
 
 async fn send_interactions(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Query(params): Query<InteractionsParams>,
     Json(input): Json<InteractionsInput>
 ) -> Result<Json<Value>, XrpcError> {
-    let Some(viewer) = state.identify(params.viewer) else {
-        return Err(XrpcError {
-            status: StatusCode::UNAUTHORIZED,
-            name: "AuthenticationRequired",
-            message: "You need to be logged in to send interactions.".to_string()
-        });
-    };
+    let viewer = state
+        .identify(&headers, params.viewer, SEND_INTERACTIONS)
+        .await?
+        .ok_or_else(|| XrpcError::authentication_required("You need to be logged in to send interactions.".to_string()))?;
 
     let now_us = util::now_us();
 

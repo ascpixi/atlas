@@ -19,8 +19,10 @@ use crate::model::subscribers::Subscriber;
 use crate::model::Model;
 use crate::{capture, util};
 
+use auth::Verifier;
 use state::AppState;
 
+mod auth;
 mod state;
 mod xrpc;
 
@@ -89,6 +91,7 @@ pub async fn run(options: ServeOptions) -> anyhow::Result<()> {
         sessions: HashMap::new().into(),
         feedback: FeedbackLog::open(&data_directory.join("feedback"), options.max_feedback_bytes)?,
         client: AtprotoClient::new(options.endpoints),
+        verifier: Verifier::default(),
         feed_uri: format!("at://{}/app.bsky.feed.generator/{}", options.publisher_did, options.feed_rkey),
         hostname: options.hostname,
         dev: options.dev,

@@ -21,6 +21,9 @@ const LIKE_COLLECTION: &str = "app.bsky.feed.like";
 /// The most records `com.atproto.repo.listRecords` can return at once.
 const MAX_LISTED_RECORDS: usize = 100;
 
+/// How long we wait for a DID document before giving up.
+const DID_DOCUMENT_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// How long we wait for a single page of records before giving up.
 const LIST_RECORDS_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -71,6 +74,18 @@ impl fmt::Display for AtUri {
     }
 }
 
+/// Returns `false` for IP addresses, ports, and names that only exist on the local network.
+fn is_public_domain(domain: &str) -> bool {
+    let has_valid_characters = domain.chars().all(|char| char.is_ascii_alphanumeric() || char == '-' || char == '.');
+    let Some((_, top_level_domain)) = domain.rsplit_once('.') else {
+        return false;
+    };
+
+    has_valid_characters
+        && top_level_domain.starts_with(|char: char| char.is_ascii_alphabetic())
+        && !["local", "localhost", "internal"].contains(&top_level_domain.to_ascii_lowercase().as_str())
+}
+
 /// Represents a parsed CAR archive. The blocks are NOT decoded.
 pub type Car = (Vec<(rs_car::Cid, Vec<u8>)>, rs_car::CarHeader);
 
@@ -87,9 +102,37 @@ struct DidDocumentService {
 }
 
 #[derive(serde::Deserialize)]
-struct DidDocument {
+struct VerificationMethod {
+    id: String,
+    #[serde(rename = "publicKeyMultibase")]
+    public_key: Option<String>
+}
+
+#[derive(serde::Deserialize)]
+pub struct DidDocument {
     #[serde(default)]
-    service: Vec<DidDocumentService>
+    service: Vec<DidDocumentService>,
+
+    #[serde(default, rename = "verificationMethod")]
+    verification_methods: Vec<VerificationMethod>
+}
+
+impl DidDocument {
+    /// Returns the URL of the PDS that hosts the repository of the account.
+    pub fn pds(&self) -> Option<&str> {
+        self.service
+            .iter()
+            .find(|service| service.id.ends_with("#atproto_pds"))
+            .map(|service| service.endpoint.as_str())
+    }
+
+    /// Returns the public key that the account signs everything with.
+    pub fn signing_key(&self) -> Option<&str> {
+        self.verification_methods
+            .iter()
+            .find(|method| method.id.ends_with("#atproto"))
+            .and_then(|method| method.public_key.as_deref())
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -165,27 +208,34 @@ impl AtprotoClient {
         Ok(response.did)
     }
 
-    /// Resolves a DID to the URL of the PDS that hosts its repository.
-    pub async fn resolve_pds(&self, did: &str) -> anyhow::Result<String> {
+    /// Downloads the DID document of `did`.
+    pub async fn resolve_did(&self, did: &str) -> anyhow::Result<DidDocument> {
         let document_url = if did.starts_with("did:plc:") {
             format!("{}/{did}", self.endpoints.plc_directory)
         } else if let Some(domain) = did.strip_prefix("did:web:") {
+            if !is_public_domain(domain) {
+                bail!("{did} does not point to a public domain.");
+            }
+
             format!("https://{domain}/.well-known/did.json")
         } else {
             bail!("The DID method of {did} is not supported (only did:plc and did:web are).");
         };
 
-        let document: DidDocument = self.http
+        self.http
             .get(document_url)
+            .timeout(DID_DOCUMENT_TIMEOUT)
             .send().await?
             .error_for_status()?
             .json().await
-            .with_context(|| format!("The DID document of {did} is malformed."))?;
+            .with_context(|| format!("The DID document of {did} is malformed."))
+    }
 
-        document.service
-            .into_iter()
-            .find(|service| service.id.ends_with("#atproto_pds"))
-            .map(|service| service.endpoint)
+    /// Resolves a DID to the URL of the PDS that hosts its repository.
+    pub async fn resolve_pds(&self, did: &str) -> anyhow::Result<String> {
+        self.resolve_did(did).await?
+            .pds()
+            .map(str::to_string)
             .ok_or_else(|| anyhow!("The DID document of {did} does not list a PDS."))
     }
 

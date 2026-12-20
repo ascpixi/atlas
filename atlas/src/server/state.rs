@@ -15,6 +15,8 @@ use crate::model::subscribers::{ImportedLike, Interaction, Subscriber};
 use crate::model::Model;
 use crate::util;
 
+use super::auth::Verifier;
+
 /// How long someone can scroll through the same feed for.
 const SESSION_DURATION: Duration = Duration::from_secs(30 * 60);
 
@@ -63,6 +65,7 @@ pub struct AppState {
 
     pub feedback: FeedbackLog,
     pub client: AtprotoClient,
+    pub verifier: Verifier,
     pub feed_uri: String,
     pub hostname: String,
     pub dev: bool,
