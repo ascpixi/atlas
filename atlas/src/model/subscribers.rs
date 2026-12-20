@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
@@ -269,7 +269,7 @@ impl Subscriber {
             .filter_map(|(did, _)| model.actor_id(did))
             .collect();
 
-        let excluded: HashSet<_> = self.liked
+        let excluded = self.liked
             .keys()
             .chain(self.seen.keys())
             .filter_map(|uri| model.post_key(uri))

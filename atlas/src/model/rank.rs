@@ -1,5 +1,7 @@
 use std::cmp::{Ordering, Reverse};
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::BinaryHeap;
+
+use foldhash::{HashMap, HashSet};
 
 use serde::Serialize;
 
@@ -72,7 +74,7 @@ pub fn rank(model: &Model, viewer: &Viewer, options: &RankOptions) -> Vec<Pick> 
             continue;
         }
 
-        let Some(likers) = post.likers_sum() else {
+        let Some(likers) = model.likers_sum(post) else {
             continue;
         };
 
@@ -83,7 +85,7 @@ pub fn rank(model: &Model, viewer: &Viewer, options: &RankOptions) -> Vec<Pick> 
         let author_weight = viewer.authors.get(&key.author).copied().unwrap_or(0.0);
         let is_in_network = author_weight > 0.0;
 
-        if !is_eligible(post.reply, is_in_network, viewer) {
+        if !is_eligible(post.reply(), is_in_network, viewer) {
             continue;
         }
 
@@ -125,7 +127,7 @@ fn is_eligible(reply: Reply, is_in_network: bool, viewer: &Viewer) -> bool {
 /// The feed may end up shorter than `options.length` if we run out of posts.
 fn blend(mut in_network: Vec<Pick>, mut out_of_network: Vec<Pick>, options: &RankOptions) -> Vec<Pick> {
     let mut feed: Vec<Pick> = Vec::with_capacity(options.length);
-    let mut posts_per_author: HashMap<ActorId, usize> = HashMap::new();
+    let mut posts_per_author: HashMap<ActorId, usize> = HashMap::default();
     let mut out_of_network_count = 0;
 
     while feed.len() < options.length {
