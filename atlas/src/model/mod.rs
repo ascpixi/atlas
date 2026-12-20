@@ -1,5 +1,5 @@
 use std::collections::hash_map::Entry;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -100,6 +100,9 @@ pub struct Model {
 
     posts: HashMap<PostKey, Post>,
 
+    /// Recently deleted posts.
+    deleted: HashSet<PostKey>,
+
     /// Who each recent reply is replying to. This is separate from `posts`, since those only
     /// include posts that have been liked at least once.
     replies: HashMap<PostKey, Option<ActorId>>,
@@ -118,6 +121,7 @@ impl Model {
             actor_ids: HashMap::new(),
             free_actor_ids: Vec::new(),
             posts: HashMap::new(),
+            deleted: HashSet::new(),
             replies: HashMap::new(),
             now_us: 0
         }
@@ -138,7 +142,7 @@ impl Model {
             }
 
             (EventKind::Post, Operation::Create | Operation::Update) => self.apply_post(event),
-            (EventKind::Post, Operation::Delete) => self.remove_post(&event.did, &event.rkey),
+            (EventKind::Post, Operation::Delete) => self.remove_post(&event.did, &event.rkey, event.time_us),
             _ => {}
         }
     }
@@ -174,6 +178,10 @@ impl Model {
 
         // Then, move the post towards the liker.
         let key = PostKey { author, tid };
+        if self.deleted.contains(&key) {
+            return;
+        }
+
         let liker_vector = self.normalized_interests(liker);
 
         let first_liker = match self.posts.get(&key) {
@@ -242,14 +250,19 @@ impl Model {
         }
     }
 
-    fn remove_post(&mut self, did: &str, rkey: &str) {
-        let (Some(&author), Some(tid)) = (self.actor_ids.get(did), tid::decode(rkey)) else {
+    fn remove_post(&mut self, did: &str, rkey: &str, time_us: u64) {
+        let Some(tid) = tid::decode(rkey) else {
             return;
         };
 
-        let key = PostKey { author, tid };
+        if !self.is_within_window(tid::timestamp_us(tid)) {
+            return;
+        }
+
+        let key = PostKey { author: self.intern(did, time_us), tid };
         self.posts.remove(&key);
         self.replies.remove(&key);
+        self.deleted.insert(key);
     }
 
     fn is_within_window(&self, created_us: u64) -> bool {
@@ -296,6 +309,7 @@ impl Model {
         let post_cutoff_us = self.now_us.saturating_sub(self.window_us);
         self.posts.retain(|key, _| tid::timestamp_us(key.tid) >= post_cutoff_us);
         self.replies.retain(|key, _| tid::timestamp_us(key.tid) >= post_cutoff_us);
+        self.deleted.retain(|key| tid::timestamp_us(key.tid) >= post_cutoff_us);
 
         let actor_cutoff_us = self.now_us.saturating_sub(self.window_us * ACTOR_RETENTION_WINDOWS);
         for (id, actor) in self.actors.iter_mut().enumerate() {
