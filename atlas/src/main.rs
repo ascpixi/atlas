@@ -1,45 +1,100 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
+use anyhow::Context;
 use chrono::Local;
-use clap::{Arg, Command};
+use clap::{Parser, Subcommand};
 use log::LevelFilter;
 
-pub mod atproto;
-pub mod util;
+mod atproto;
+mod util;
 
-mod live;
+#[derive(Parser)]
+#[command(version, about = "A personalized Bluesky feed.")]
+struct Cli {
+    /// The directory to store logs in.
+    #[arg(long, default_value = "./logs", global = true)]
+    log_dir: PathBuf,
 
-create_logging_shorthands!(($) "main");
+    #[command(subcommand)]
+    command: Command
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Downloads the repository of an account.
+    InspectRepo {
+        /// The DID or handle of the account.
+        actor: String,
+
+        #[arg(long, default_value = "https://bsky.network")]
+        relay: String,
+
+        #[arg(long, default_value = "https://plc.directory")]
+        plc_directory: String,
+
+        #[arg(long, default_value = "https://public.api.bsky.app")]
+        appview: String
+    }
+}
 
 #[tokio::main]
-async fn main() {
-    let cli = Command::new("atlas")
-        .version("0.0.1")
-        .arg(
-            Arg::new("log")
-                .short('l')
-                .long("log")
-                .default_value("./logs")
-                .help("The directory to store logs in.")
-        );
+async fn main() -> anyhow::Result<()> {
+    let cli = Cli::parse();
+    setup_logging(&cli.log_dir)?;
 
-    let matches = cli.get_matches();
+    match cli.command {
+        Command::InspectRepo { actor, relay, plc_directory, appview } => {
+            let client = atproto::AtprotoClient::new(atproto::AtprotoEndpoints {
+                relay,
+                plc_directory,
+                appview
+            });
 
-    let log_dir = matches.get_one::<String>("log").unwrap();
-
-    std::fs::create_dir_all(log_dir).expect("Could not create log directory");
-    
-    // If there is a `latest.log` file already, rotate it via its creation timestamp
-    let logfile_path = PathBuf::from_iter([log_dir, "latest.log"]);
-    if let Ok(metadata) = std::fs::metadata(&logfile_path) {
-        if !metadata.is_file() {
-            eprintln!("error: latest log file is a directory - please delete it manually if possible");
-            std::process::exit(1);
+            inspect_repo(&client, &actor).await
         }
+    }
+}
 
-        let timestamp = Local::now().format("%Y-%m-%d_%H-%M-%S").to_string();
-        std::fs::rename(&logfile_path, format!("logs/{timestamp}.log"))
-            .expect("Could not rename previous logfile");
+async fn inspect_repo(client: &atproto::AtprotoClient, actor: &str) -> anyhow::Result<()> {
+    let did = if actor.starts_with("did:") {
+        actor.to_string()
+    } else {
+        client.resolve_handle(actor).await
+            .with_context(|| format!("Could not resolve the handle {actor}."))?
+    };
+
+    log::info!("Downloading the repository of {did}...");
+    let car = client.download_repo(&did).await?;
+    let records = atproto::repo::read_records(car)?;
+
+    let replies = records.posts.iter().filter(|post| post.reply_parent.is_some()).count();
+    let newest_like = records.likes.iter().map(|like| like.created_at).max();
+    let newest_post = records.posts.iter().max_by_key(|post| post.created_at);
+
+    println!("Repository of {did}:");
+    println!("  {} posts ({replies} are replies)", records.posts.len());
+    println!("  {} likes (newest: {newest_like:?})", records.likes.len());
+    println!("  {} reposts", records.reposts.len());
+    println!("  {} follows", records.follows.len());
+    println!("  {} blocks", records.blocks.len());
+    println!("  {} malformed records", records.malformed);
+
+    if let Some(post) = newest_post {
+        println!("Newest post: at://{did}/{}/{} ({})", atproto::POST_COLLECTION, post.rkey, post.created_at);
+    }
+
+    Ok(())
+}
+
+fn setup_logging(log_dir: &Path) -> anyhow::Result<()> {
+    std::fs::create_dir_all(log_dir)
+        .with_context(|| format!("Could not create the log directory {}.", log_dir.display()))?;
+
+    let latest_path = log_dir.join("latest.log");
+    if latest_path.is_file() {
+        let timestamp = Local::now().format("%Y-%m-%d_%H-%M-%S");
+        std::fs::rename(&latest_path, log_dir.join(format!("{timestamp}.log")))
+            .context("Could not rotate the previous log file.")?;
     }
 
     fern::Dispatch::new()
@@ -53,10 +108,10 @@ async fn main() {
             ))
         })
         .level(LevelFilter::Info)
-        .chain(fern::log_file(logfile_path).unwrap())
+        .chain(fern::log_file(latest_path)?)
         .chain(std::io::stdout())
         .apply()
-        .expect("Could not setup fern logging");
+        .context("Could not set up logging.")?;
 
-    live::perform_live_sync().await;
+    Ok(())
 }

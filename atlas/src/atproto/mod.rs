@@ -1,362 +1,190 @@
-use std::{collections::HashMap, sync::Mutex, time::Duration};
-use std::time::SystemTime;
-use lazy_static::lazy_static;
-use futures::{StreamExt, TryStreamExt};
-use reqwest::{header::{ACCEPT_ENCODING, USER_AGENT}, Url};
+use std::fmt;
+use std::time::Duration;
+
+use anyhow::{anyhow, bail, Context};
+use futures::TryStreamExt;
+use reqwest::header::{ACCEPT_ENCODING, USER_AGENT};
 
 use crate::util;
 
 pub mod ipld;
 pub mod mst;
+pub mod repo;
 
-#[derive(Hash, Eq, PartialEq, Clone)]
-pub struct NormalizedAtUri {
-    pub did: String,
+/// The collection (NSID) that all posts live in.
+pub const POST_COLLECTION: &str = "app.bsky.feed.post";
+
+/// How long we wait for a full repository download before giving up.
+/// Some repositories take up tens of megabytes, and some PDSes are quite slow.
+const REPO_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(4 * 60);
+
+/// Represents an AT URI that points to a single record, e.g.
+/// `at://did:plc:xggvpr6dqlxdit3gjqg3wn6t/app.bsky.feed.post/3keq6wv2c4v2x`.
+#[derive(Debug, Hash, Eq, PartialEq, Clone)]
+pub struct AtUri {
+    /// The owner of the record. Usually a DID, but do note that handles are also valid here.
+    pub authority: String,
     pub collection: String,
     pub rkey: String
 }
 
-/// Parses an AT URI that points to a record.
-pub async fn parse_at_uri(mut uri: &str, atp: &AtprotoClient) -> Option<NormalizedAtUri> {
-    uri = uri.trim();
+impl AtUri {
+    /// Parses an AT URI that points to a record. Returns `None` if the URI is malformed, or
+    /// if it points to something else (e.g. a whole collection).
+    pub fn parse(uri: &str) -> Option<AtUri> {
+        let path = uri.trim().strip_prefix("at://")?;
 
-    macro_rules! report_err {
-        ($err: expr) => {
-            if uri.len() > 90 {
-                let abbr = &uri[..90];
-                println!("warn: {}: {}...", $err, abbr);
-            } else {
-                println!("warn: {}: {}", $err, uri);
-            }
+        // Tolerate a single trailing slash
+        let path = path.strip_suffix('/').unwrap_or(path);
 
+        let mut segments = path.split('/');
+        let authority = segments.next()?;
+        let collection = segments.next()?;
+        let rkey = segments.next()?;
+
+        let any_segment_empty = authority.is_empty() || collection.is_empty() || rkey.is_empty();
+        if any_segment_empty || segments.next().is_some() {
             return None;
         }
+
+        Some(AtUri {
+            authority: authority.to_string(),
+            collection: collection.to_string(),
+            rkey: rkey.to_string()
+        })
     }
-
-    if !uri.starts_with("at://") {
-        report_err!("missing AT URI prefix");
-    }
-
-    // Tolerate a single trailing slash
-    let parts = if uri.ends_with("/") { &uri[5..(uri.len() - 1)] } else { &uri[5..] };
-    let tokens: Vec<&str> = parts.split("/").collect();
-
-    if tokens.len() != 3 {
-        let l = tokens.len();
-        report_err!(format!("encountered {l} tokens instead of 3 in AT URI"));
-    }
-
-    let mut resolved_did: Option<String> = None;
-    if !tokens[0].starts_with("did:") {
-        // AUTHORITY is not a DID; we need to transform the domain to one
-        let handle = tokens[0];
-        let resp = atp.resolve_handle(handle).await;
-
-        if let Ok(resp) = resp {
-            resolved_did = Some(resp.did);
-        } else {
-            println!("warn: could not resolve handle {handle} for an AT URI");
-            report_err!("couldn't resolve handle for AT URI");
-        }
-    }
-
-    return Some(NormalizedAtUri {
-        did: if let Some(x) = resolved_did { x } else { tokens[0][4..].to_string() },
-        collection: tokens[1].to_string(),
-        rkey: tokens[2].to_string()
-    });
 }
 
-/// Represents a parsed CAR archive, with all blocks being parsed as IPLDs. If a block
-/// is not a valid IPLD, it will not be included in the vector.
+impl fmt::Display for AtUri {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "at://{}/{}/{}", self.authority, self.collection, self.rkey)
+    }
+}
+
+/// Represents a parsed CAR archive. The blocks are NOT decoded.
 pub type Car = (Vec<(rs_car::Cid, Vec<u8>)>, rs_car::CarHeader);
 
-#[derive(Debug, serde::Deserialize)]
-pub struct Repo {
-    pub did: String,
-    pub head: String,
-    pub rev: String,
-    pub active: Option<bool>,
-    #[serde(default)] pub status: Option<String>
+#[derive(serde::Deserialize)]
+struct ResolveHandleResponse {
+    did: String
 }
 
-/// Represents a response from the `com.atproto.sync.getRepo` XRPC endpoint.
-#[derive(Debug, serde::Deserialize)]
-pub struct ListReposResponse {
-    pub cursor: Option<String>,
-    pub repos: Vec<Repo>
+#[derive(serde::Deserialize)]
+struct DidDocumentService {
+    id: String,
+    #[serde(rename = "serviceEndpoint")]
+    endpoint: String
 }
 
-/// Represents a response from the `com.atproto.identity.resolveHandle` XRPC endpoint.
-#[derive(Debug, serde::Deserialize)]
-pub struct ResolveHandleResponse {
-    pub did: String
+#[derive(serde::Deserialize)]
+struct DidDocument {
+    #[serde(default)]
+    service: Vec<DidDocumentService>
 }
 
-/// Represents a repo that was retrieved via the `com.atproto.sync.getRepo` endpoint.
-pub struct RetrievedRepo {
-    pub raw_length: u64,
-    pub car: Car
+/// Represents endpoints the `AtprotoClient` makes requests to.
+pub struct AtprotoEndpoints {
+    /// The relay to fall back to when we can't reach a PDS.
+    pub relay: String,
+
+    /// The directory to use when resolving `did:plc` DIDs.
+    pub plc_directory: String,
+
+    /// The AppView to use when resolving handles.
+    pub appview: String
 }
 
-/// Represents the state of the AT Protocol client, which can retrieve data from
-/// specific PDSes or a relay.
+/// Represents an AT Protocol client, which can resolve identities and download repositories.
 pub struct AtprotoClient {
-    /// The HTTP client to use when performing requests.
-    client: reqwest::Client,
-
-    /// The URL of the relay, used when no specific PDS is specified.
-    relay_url: String
-}
-
-/// Represents an error which may occur when retrieving a repository from a PDS or a relay.
-#[derive(Debug)]
-pub enum RepoError {
-    Request(reqwest::Error),
-    Decode(rs_car::CarDecodeError)
-}
-
-impl From<reqwest::Error> for RepoError {
-    fn from(err: reqwest::Error) -> Self { RepoError::Request(err)}
-}
-
-impl From<rs_car::CarDecodeError> for RepoError {
-    fn from(err: rs_car::CarDecodeError) -> Self { RepoError::Decode(err) }
+    http: reqwest::Client,
+    endpoints: AtprotoEndpoints
 }
 
 impl AtprotoClient {
-    pub fn new(relay_url: impl Into<String>) -> Self {
-        Self {
-            client: reqwest::Client::builder()
-                .default_headers(
-                    util::http_headers(&[
-                        (USER_AGENT, "Mozilla/5.0 (compatible; AtlasBackfiller/0.0.1; +https://atlas.ascpixi.dev)"),
-                        (ACCEPT_ENCODING, "gzip;q=1.0, identity;q=0.5")
-                    ])
-                )
-                .build()
-                .unwrap(),
+    pub fn new(endpoints: AtprotoEndpoints) -> Self {
+        let http = reqwest::Client::builder()
+            .default_headers(util::http_headers(&[
+                (USER_AGENT, util::USER_AGENT),
+                (ACCEPT_ENCODING, "gzip;q=1.0, identity;q=0.5")
+            ]))
+            .build()
+            .expect("The HTTP client configuration should always be valid.");
 
-            relay_url: relay_url.into()
-        }
+        Self { http, endpoints }
     }
 
-    /// Lists all repos known by the relay.
-    pub async fn list_repos(
-        &self,
-        limit: Option<i32>,
-        cursor: Option<&str>
-    ) -> Result<ListReposResponse, reqwest::Error> {
-        let root = &self.relay_url;
+    /// Resolves a handle (e.g. `ascpixi.dev`) to a DID.
+    pub async fn resolve_handle(&self, handle: &str) -> anyhow::Result<String> {
+        let url = format!("{}/xrpc/com.atproto.identity.resolveHandle", self.endpoints.appview);
 
-        let mut params = Vec::new();
-        if let Some(limit) = limit {
-            params.push(("limit", limit.to_string()))
-        }
-
-        if let Some(cursor) = cursor {
-            params.push(("cursor", cursor.to_string()))
-        }
-
-        self.client
-            .get(format!("{root}/xrpc/com.atproto.sync.listRepos"))
-            .query(&params)
+        let response: ResolveHandleResponse = self.http
+            .get(url)
+            .query(&[("handle", handle)])
             .send().await?
-            .json::<ListReposResponse>()
-            .await
+            .error_for_status()?
+            .json().await?;
+
+        Ok(response.did)
     }
 
-    /// Gets the parsed CAR data of a repo from the given PDS. If None is specified
-    /// for `service`, the relay is used instead.
-    pub async fn get_repo(
-        &self,
-        did: &str,
-        service: Option<&str>
-    ) -> Result<RetrievedRepo, RepoError> {
-        let root = service.unwrap_or(&self.relay_url);
+    /// Resolves a DID to the URL of the PDS that hosts its repository.
+    pub async fn resolve_pds(&self, did: &str) -> anyhow::Result<String> {
+        let document_url = if did.starts_with("did:plc:") {
+            format!("{}/{did}", self.endpoints.plc_directory)
+        } else if let Some(domain) = did.strip_prefix("did:web:") {
+            format!("https://{domain}/.well-known/did.json")
+        } else {
+            bail!("The DID method of {did} is not supported (only did:plc and did:web are).");
+        };
 
-        let resp = self.client
-            .get(format!("{root}/xrpc/com.atproto.sync.getRepo"))
+        let document: DidDocument = self.http
+            .get(document_url)
+            .send().await?
+            .error_for_status()?
+            .json().await
+            .with_context(|| format!("The DID document of {did} is malformed."))?;
+
+        document.service
+            .into_iter()
+            .find(|service| service.id.ends_with("#atproto_pds"))
+            .map(|service| service.endpoint)
+            .ok_or_else(|| anyhow!("The DID document of {did} does not list a PDS."))
+    }
+
+    /// Downloads the full repository of `did` from the given PDS or relay.
+    pub async fn get_repo(&self, did: &str, service: &str) -> anyhow::Result<Car> {
+        let response = self.http
+            .get(format!("{service}/xrpc/com.atproto.sync.getRepo"))
             .query(&[("did", did)])
-            .timeout(Duration::from_secs(4 * 60))
-            .send().await?;
+            .timeout(REPO_DOWNLOAD_TIMEOUT)
+            .send().await?
+            .error_for_status()?;
 
-        let mut downloaded = 0u64;
-        let mut stream = resp
+        let mut stream = response
             .bytes_stream()
-            .map(|chunk| {
-                if let Ok(chunk) = &chunk {
-                    downloaded += chunk.len() as u64;
-                }
-
-                chunk
-            })
             .map_err(futures::io::Error::other)
             .into_async_read();
 
-        let car = rs_car::car_read_all(&mut stream, true).await;
-
-        if let Err(err) = car {
-            Err(err.into())
-        } else {
-            Ok(RetrievedRepo {
-                car: car.unwrap(),
-                raw_length: downloaded
-            })
-        }
-    }
-
-    /// Resolves a handle (domain name) to a DID.
-    pub async fn resolve_handle(
-        &self,
-        handle: &str
-     ) -> Result<ResolveHandleResponse, reqwest::Error> {
-        let root = &self.relay_url;
-
-        self.client
-            .get(format!("{root}/xrpc/com.atproto.identity.resolveHandle"))
-            .query(&[
-                ("handle", handle)
-            ])
-            .send().await?
-            .json::<ResolveHandleResponse>()
+        let car = rs_car::car_read_all(&mut stream, true)
             .await
-    }
-}
+            .map_err(|err| anyhow!("The repository of {did} is not a valid CAR file: {err:?}"))?;
 
-lazy_static! {
-    /// Maps PDS'es on cooldown to the time their cooldown period ends, as well as the
-    /// actual cooldown amount.
-    static ref PDS_COOLDOWN: Mutex<
-        HashMap<String, (SystemTime, Duration)>
-    > = Mutex::new(HashMap::new());
-}
-
-/// Attempts to get repository data from a PDS, managing cooldowns.
-async fn try_get_repo_from_pds<'a>(
-    atp: &AtprotoClient,
-    pds: Option<&str>,
-    did: &str
-) -> Option<Car> {
-    if pds.is_none() {
-        return None;
+        Ok(car)
     }
 
-    let pds = pds.unwrap();
-
-    let mut prev_cooldown: Option<Duration> = None;
-
-    {
-        let mut pds_cooldown = PDS_COOLDOWN.lock().unwrap();
-
-        if pds_cooldown.contains_key(pds) {
-            let (expires, duration) = *pds_cooldown.get(pds).unwrap();
-            if expires > SystemTime::now() {
-                return None; // PDS is on cooldown
-            }
-
-            println!("info: cooldown for PDS {pds} expired");
-            prev_cooldown = Some(duration);
-            pds_cooldown.remove(pds);
-        }
-    }
-
-    let started_at = SystemTime::now();
-    let fetch_result = atp.get_repo(did, Some(pds)).await;
-    let took_secs = SystemTime::now()
-        .duration_since(started_at)
-        .unwrap()
-        .as_secs_f32();
-
-    if fetch_result.is_err() {
-        println!("warn: request to PDS {pds} failed for {did}, trying the relay");
-        return None;
-    }
-
-    let repo = fetch_result.unwrap();
-
-    if took_secs > 3.0 {
-        // If we're reaching speeds < 1 mb/s, and the download took more than 3s,
-        // that means that something is probably going on with that PDS. If that's
-        // the case, we put it on hold for 5 minutes (or double the previous timeout amount)
-        // before we start directly downloading from it again.
-        let mbps = repo.raw_length as f32 / (1024.0 * 1024.0) / took_secs;
-        
-        if mbps < 1.0 {
-            let cooldown_time = if let Some(c) = prev_cooldown {
-                c * 2
-            } else {
-                Duration::from_secs(5 * 60)
-            };
-
-            let cooldown_time_s = cooldown_time.as_secs_f32();
-
-            println!("warn: PDS {pds} took {took_secs:.2}s with {mbps:.2} MiB/s - putting it on timeout for {cooldown_time_s:.2}s");
-            PDS_COOLDOWN.lock().unwrap().insert(
-                pds.into(), 
-                (SystemTime::now() + cooldown_time, cooldown_time)
-            );
-        }
-    }
-
-    return Some(repo.car);
-}
-
-/// Gets the data for the given repository, trying to request data from the PDS
-/// first if it has been specified. Also applies cooldowns to malfunctioning PDS'es,
-/// and re-routes traffic to the relay as a fallback.
-pub async fn get_repo_data(
-    atp: &AtprotoClient,
-    did: &str, pds: Option<&str>
-) -> Result<Car, RepoError> {
-    if let Some(car) = try_get_repo_from_pds(atp, pds, did).await {
-        return Ok(car);
-    } else {
-        return match atp.get_repo(did, None).await {
-            Ok(resp) => Ok(resp.car),
+    /// Downloads the full repository of `did` from its PDS. If that doesn't work, falls back to the relay.
+    pub async fn download_repo(&self, did: &str) -> anyhow::Result<Car> {
+        let pds_attempt = match self.resolve_pds(did).await {
+            Ok(pds) => self.get_repo(did, &pds).await,
             Err(err) => Err(err)
         };
-    }
-}
 
-/// Removes the 'did:' prefix from the given string.
-pub fn shorten_did(did: &str) -> &str {
-    if did.starts_with("did:") { &did[4..] } else { did }
-}
-
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PartialPlcService {
-    service_endpoint: String,
-}
-
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PartialPlcResponse {
-    service: Vec<PartialPlcService>,
-}
-
-/// Gets the PDS for a DID PLC. If the given DID is not a DID PLC (i.e. prefixed with
-/// "did:plc"), this function will throw an error;
-pub async fn pds_for_did_plc(did: &str, plc_dir_url: &str) -> Result<Option<String>, Box<dyn std::error::Error>> {
-    if !did.starts_with("did:plc:") {
-        return Err(format!("Given DID {did} is not a valid DID PLC").into());
-    }
-
-    let url = Url::parse(plc_dir_url)?.join(&format!("/{did}"))?;
-    let response = reqwest::get(url).await?;
-
-    if response.status() != reqwest::StatusCode::OK {
-        return Ok(None);
-    }
-
-    let data: PartialPlcResponse = match response.json().await {
-        Ok(data) => data,
-        Err(_) => {
-            eprintln!("warn: DID PLC response for {did} returned HTTP 200, but the schema is invalid");
-            return Ok(None);
+        match pds_attempt {
+            Ok(car) => Ok(car),
+            Err(pds_err) => {
+                log::warn!("Could not download {did} from its PDS ({pds_err:#}), trying the relay instead.");
+                self.get_repo(did, &self.endpoints.relay).await
+            }
         }
-    };
-
-    Ok(data.service.first().map(|s| s.service_endpoint.clone()))
+    }
 }

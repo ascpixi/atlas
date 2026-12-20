@@ -18,37 +18,26 @@ pub struct MstTreeEntry {
 /// For example, this means that if we were to index the lookup
 /// with key `x`, we would get an array of `MstTreeEntries` where one `MstTreeEntry` would have
 /// a `value` CID value equal to `x`.
-/// 
-/// CIDs are not duplicated. The `lookup` hash-map references data from the `MstTreeEntry` arrays
-/// themselves.
 pub struct MstLookup {
     /// Encodes the 'e' fields of nodes, in arbitrary order. The values in the `lookup` map
     /// index into this vector.
     nodes: Vec<Vec<MstTreeEntry>>,
 
     /// Maps CIDs to indices into `nodes`.
-    // This is a self-referential structure, and as such we use an unsafe pointer
-    // here. `nodes` and `lookup` cannot outlive one another, and so this should
-    // be fine.
-    //
-    // I couldn't for the life of me satisfy the borrow checker to acknowledge that
-    // we are referencing data from `nodes`, so, if anyone wants to make a PR that will
-    // remove unsafe code from this and satisfy the wild beast that is the borrow checker,
-    // please be my guest <3
-    lookup: HashMap<*const Cid, usize>
+    lookup: HashMap<Cid, usize>
 }
 
 impl MstLookup {
     /// Gets the `e` (entries) value that holds an `MstTreeEntry`, with a `v` (value) field
     /// equal to `cid`.
     pub fn entries_for(&self, cid: &Cid) -> Option<&Vec<MstTreeEntry>> {
-        let idx = self.lookup.get(&(cid as *const Cid))?;
+        let idx = self.lookup.get(cid)?;
         return Some(&self.nodes[*idx]);
     }
 
     /// Determines whether the MST contains an `MstTreeEntry` with the given CID.
     pub fn contains_key(&self, cid: &Cid) -> bool {
-        return self.lookup.contains_key(&(cid as *const Cid));
+        return self.lookup.contains_key(cid);
     }
 
     /// Builds a new `MstLookup`.
@@ -131,19 +120,15 @@ impl MstLookup {
             }
 
             // Now that we have the more memory-efficient Rust representation, append it
-            // to our MST node list. Note that we don't add it to the lookup hash-map *yet*,
-            // because the vector might need to change in size, and thus, be reallocated, which
-            // causes copying.
+            // to our MST node list.
             mst.nodes.push(entries);
         }
 
         mst.nodes.shrink_to_fit();
 
-        // Now that we have all of the MST nodes in `mst.nodes`, and the vector will not be
-        // re-allocated, we can safely create the hash-map lookup table.
         for node_idx in 0..mst.nodes.len() {
             for entry in &mst.nodes[node_idx] {
-                mst.lookup.insert(&entry.value as *const Cid, node_idx);
+                mst.lookup.insert(entry.value, node_idx);
             }
         }
 
