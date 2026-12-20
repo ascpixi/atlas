@@ -11,6 +11,7 @@ use anyhow::{bail, Context};
 use tokio::sync::{watch, Notify};
 
 use crate::atproto::{AtprotoClient, AtprotoEndpoints};
+use crate::content::image::ImageModel;
 use crate::content::text::TextModel;
 use crate::content::ContentStore;
 use crate::feedback::FeedbackLog;
@@ -45,6 +46,7 @@ pub struct ServeOptions {
     pub endpoints: AtprotoEndpoints,
     pub model_directory: PathBuf,
     pub text_model_directory: PathBuf,
+    pub image_model_directory: PathBuf,
 
     /// The public hostname of the server, e.g. `atlas.ascpixi.dev`.
     pub hostname: String,
@@ -74,6 +76,7 @@ pub async fn run(options: ServeOptions) -> anyhow::Result<()> {
     log::info!("Loaded the embeddings of {} authors.", embeddings.len());
 
     let text_model = TextModel::load(&options.text_model_directory)?;
+    let image_model = ImageModel::load(&options.image_model_directory)?;
 
     let mut ingest_options = options.ingest;
     let data_directory = ingest_options.data_directory.clone();
@@ -93,6 +96,7 @@ pub async fn run(options: ServeOptions) -> anyhow::Result<()> {
         model: model.into(),
         embeddings,
         text_model,
+        image_model,
         content: ContentStore::default().into(),
         subscribers: subscribers.into(),
         imports: HashMap::new().into(),

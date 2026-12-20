@@ -1,8 +1,9 @@
 use super::rank::Pick;
 use super::ActorId;
 
-const CONTENT_WEIGHT: f32 = 0.25;
+const CONTENT_WEIGHT: f32 = 1.0;
 const POPULARITY_WEIGHT: f32 = 0.5;
+const CONTENTION_WEIGHT: f32 = -0.3;
 
 /// The most posts a single author can have in the feed.
 const MAX_POSTS_PER_AUTHOR: usize = 2;
@@ -17,7 +18,16 @@ pub struct Candidate {
     /// How similar the post is to the ones the viewer liked.
     pub similarity: f32,
 
-    pub likes: u32
+    pub likes: u32,
+
+    /// How much people argue about the post. This is `None` if we don't know yet.
+    pub contention: Option<f32>
+}
+
+/// Returns how much people argue about a post. Posts like these have a lot of replies and quotes, but not
+/// that many likes.
+pub fn contention(likes: u32, replies: u32, quotes: u32) -> f32 {
+    ((replies + 2 * quotes + 1) as f32 / (likes + 5) as f32).ln()
 }
 
 /// Sorts the posts of a feed by their rank. `candidates` should be in the order `rank` returned them in.
@@ -26,11 +36,20 @@ pub fn rerank(candidates: Vec<Candidate>) -> Vec<Pick> {
     let content = standardize(candidates.iter().map(|candidate| candidate.similarity).collect());
     let popularity = standardize(candidates.iter().map(|candidate| (candidate.likes as f32).ln_1p()).collect());
 
+    let known_contention: Vec<_> = candidates.iter().filter_map(|candidate| candidate.contention).collect();
+    let average_contention = known_contention.iter().sum::<f32>() / known_contention.len().max(1) as f32;
+    let contention = standardize(
+        candidates.iter().map(|candidate| candidate.contention.unwrap_or(average_contention)).collect()
+    );
+
     let mut picks: Vec<_> = candidates
         .into_iter()
         .enumerate()
         .map(|(index, candidate)| Pick {
-            score: order[index] + CONTENT_WEIGHT * content[index] + POPULARITY_WEIGHT * popularity[index],
+            score: order[index]
+                + CONTENT_WEIGHT * content[index]
+                + POPULARITY_WEIGHT * popularity[index]
+                + CONTENTION_WEIGHT * contention[index],
             ..candidate.pick
         })
         .collect();
@@ -87,7 +106,8 @@ mod tests {
             .map(|author| Candidate {
                 pick: pick(author),
                 similarity: if author == 10 { 0.9 } else { 0.1 },
-                likes: 5
+                likes: 5,
+                contention: None
             })
             .collect();
 

@@ -1,7 +1,14 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures::future::join_all;
+
+use crate::atproto::PostDetails;
+use crate::content::image::ImageVector;
+use crate::content::PostContent;
 use crate::model::rank::{self, RankOptions};
+use crate::model::rerank::contention;
 use crate::util;
 
 use super::state::AppState;
@@ -56,18 +63,24 @@ impl AppState {
 
         for uris in unread.chunks(POSTS_PER_REQUEST) {
             let posts = self.client.get_posts(uris).await?;
+            let images = self.download_images(&posts).await;
             let state = self.clone();
             let uris = uris.to_vec();
 
             tokio::task::spawn_blocking(move || {
                 for uri in uris {
                     // Deleted posts are missing from the response.
-                    let vector = match posts.get(&uri) {
-                        Some(text) => state.text_model.embed(text)?,
-                        None => None
+                    let content = match posts.get(&uri) {
+                        Some(post) => PostContent {
+                            text: state.text_model.embed(&post.text)?,
+                            image: images.get(&uri).and_then(|image| state.embed_image(image)),
+                            contention: Some(contention(post.likes, post.replies, post.quotes))
+                        },
+
+                        None => PostContent::default()
                     };
 
-                    state.content.write().insert(uri, vector, util::now_us());
+                    state.content.write().insert(uri, content, util::now_us());
                 }
 
                 anyhow::Ok(())
@@ -79,6 +92,31 @@ impl AppState {
         }
 
         Ok(())
+    }
+
+    /// Returns the image of each post that has one, by its AT URI.
+    async fn download_images(&self, posts: &HashMap<String, PostDetails>) -> HashMap<String, Vec<u8>> {
+        let downloads = posts
+            .iter()
+            .filter_map(|(uri, post)| Some((uri, post.image_url.as_ref()?)))
+            .map(|(uri, url)| async move {
+                match self.client.download_image(url).await {
+                    Ok(image) => Some((uri.clone(), image)),
+                    Err(err) => {
+                        log::warn!("Could not download an image of {uri}: {err:#}");
+                        None
+                    }
+                }
+            });
+
+        join_all(downloads).await.into_iter().flatten().collect()
+    }
+
+    fn embed_image(&self, image: &[u8]) -> Option<Box<ImageVector>> {
+        self.image_model
+            .embed(image)
+            .inspect_err(|err| log::warn!("Could not read an image: {err:#}"))
+            .ok()
     }
 
     /// Returns the posts we should read for the given subscriber.

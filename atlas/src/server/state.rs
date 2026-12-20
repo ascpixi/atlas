@@ -7,6 +7,7 @@ use parking_lot::{Mutex, RwLock};
 use tokio::sync::{watch, Notify};
 
 use crate::atproto::{AtUri, AtprotoClient};
+use crate::content::image::ImageModel;
 use crate::content::text::TextModel;
 use crate::content::ContentStore;
 use crate::feedback::FeedbackLog;
@@ -56,6 +57,7 @@ pub struct AppState {
     pub model: RwLock<Model>,
     pub embeddings: Arc<Embeddings>,
     pub text_model: TextModel,
+    pub image_model: ImageModel,
     pub content: RwLock<ContentStore>,
 
     /// All subscribers, by their DID.
@@ -272,15 +274,18 @@ impl AppState {
 
     fn rerank(&self, model: &Model, picks: Vec<Pick>, subscriber: &Subscriber) -> Vec<Pick> {
         let posts: Vec<_> = picks.iter().map(|pick| model.post_uri(pick.post)).collect();
-        let similarities = self.content.read().similarities(&posts, subscriber.recent_likes.iter());
+        let content = self.content.read();
+        let similarities = content.similarities_to_likes(&posts, &subscriber.recent_likes);
 
         let candidates = picks
             .into_iter()
+            .zip(&posts)
             .zip(similarities)
-            .map(|(pick, similarity)| Candidate {
+            .map(|((pick, post), similarity)| Candidate {
                 pick,
                 similarity,
-                likes: model.post(pick.post).map_or(0, |post| post.likes)
+                likes: model.post(pick.post).map_or(0, |post| post.likes),
+                contention: content.contention(post)
             })
             .collect();
 

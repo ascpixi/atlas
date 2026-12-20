@@ -105,6 +105,10 @@ enum Command {
         #[arg(long)]
         text_model: PathBuf,
 
+        /// The directory of the image model.
+        #[arg(long)]
+        image_model: PathBuf,
+
         /// The public hostname of the server, e.g. "atlas.ascpixi.dev".
         #[arg(long)]
         hostname: String,
@@ -172,6 +176,7 @@ async fn main() -> anyhow::Result<()> {
             stream,
             model,
             text_model,
+            image_model,
             hostname,
             publisher,
             feed_rkey,
@@ -191,6 +196,7 @@ async fn main() -> anyhow::Result<()> {
                 },
                 model_directory: model,
                 text_model_directory: text_model,
+                image_model_directory: image_model,
                 hostname,
                 publisher_did: publisher,
                 feed_rkey,

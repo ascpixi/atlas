@@ -16,6 +16,7 @@ clap = { version = "4.5.20", features = ["cargo", "derive"] }
 fern = "0.7.0"
 futures = { version = "0.3.31", features = ["io-compat"] }
 half = "2.7.1"
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
 k256 = "0.14.0"
 libipld = "0.16.0"
 log = "0.4.22"

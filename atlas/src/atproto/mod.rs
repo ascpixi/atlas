@@ -6,6 +6,7 @@ use anyhow::{anyhow, bail, Context};
 use chrono::{DateTime, Utc};
 use futures::TryStreamExt;
 use reqwest::header::{ACCEPT_ENCODING, USER_AGENT};
+use serde_json::Value;
 
 use crate::util;
 
@@ -30,6 +31,9 @@ const LIST_RECORDS_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// How long we wait for the AppView to return posts before giving up.
 const GET_POSTS_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// How long we wait for an image before giving up.
+const IMAGE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long we wait for a full repository download before giving up.
 /// Some repositories take up tens of megabytes, and some PDSes are quite slow.
@@ -147,7 +151,7 @@ struct ListRecordsResponse {
 
 #[derive(serde::Deserialize)]
 struct ListedRecord {
-    value: serde_json::Value
+    value: Value
 }
 
 /// Represents a like of a post, as listed by a PDS.
@@ -175,12 +179,33 @@ struct GetPostsResponse {
 #[derive(serde::Deserialize)]
 struct PostView {
     uri: String,
-    record: serde_json::Value,
-    embed: Option<serde_json::Value>
+    record: Value,
+    embed: Option<Value>,
+
+    #[serde(default, rename = "likeCount")]
+    likes: u32,
+
+    #[serde(default, rename = "replyCount")]
+    replies: u32,
+
+    #[serde(default, rename = "quoteCount")]
+    quotes: u32
+}
+
+/// Represents the content of a post, as returned by the AppView.
+pub struct PostDetails {
+    /// The text of the post, along with the text of the post it quotes or the title of its link.
+    pub text: String,
+
+    /// The URL of a small version of the first image. For videos, this is the thumbnail.
+    pub image_url: Option<String>,
+
+    pub likes: u32,
+    pub replies: u32,
+    pub quotes: u32
 }
 
 impl PostView {
-    /// Returns the text of the post, along with the text of the post it quotes or the title of its link.
     fn full_text(&self) -> String {
         let text = self.record["text"].as_str().unwrap_or_default();
 
@@ -196,6 +221,21 @@ impl PostView {
             None => text.to_string()
         }
     }
+}
+
+/// Returns the URL of the first image in an embed. If it doesn't have any, looks for one in the quoted post.
+fn find_image(embed: &Value) -> Option<&str> {
+    let media = embed.get("media").unwrap_or(embed);
+
+    let own_image = ["/images/0/thumb", "/items/0/thumbnail", "/thumbnail", "/external/thumb"]
+        .iter()
+        .find_map(|pointer| media.pointer(pointer)?.as_str());
+
+    own_image.or_else(|| {
+        ["/record/embeds/0", "/record/record/embeds/0"]
+            .iter()
+            .find_map(|pointer| find_image(embed.pointer(pointer)?))
+    })
 }
 
 /// Represents endpoints the `AtprotoClient` makes requests to.
@@ -243,8 +283,8 @@ impl AtprotoClient {
         Ok(response.did)
     }
 
-    /// Returns the text of each post, by its AT URI. If a post does not exist, it will not be present in the returned hashmap.
-    pub async fn get_posts(&self, uris: &[String]) -> anyhow::Result<HashMap<String, String>> {
+    /// Returns the content of each post, by its AT URI. If a post does not exist, it will not be present in the returned hashmap.
+    pub async fn get_posts(&self, uris: &[String]) -> anyhow::Result<HashMap<String, PostDetails>> {
         let query: Vec<_> = uris.iter().map(|uri| ("uris", uri)).collect();
 
         let response: GetPostsResponse = self.http
@@ -259,10 +299,27 @@ impl AtprotoClient {
         Ok(response.posts
             .into_iter()
             .map(|post| {
-                let text = post.full_text();
-                (post.uri, text)
+                let details = PostDetails {
+                    text: post.full_text(),
+                    image_url: post.embed.as_ref().and_then(find_image).map(str::to_string),
+                    likes: post.likes,
+                    replies: post.replies,
+                    quotes: post.quotes
+                };
+
+                (post.uri, details)
             })
             .collect())
+    }
+
+    pub async fn download_image(&self, url: &str) -> anyhow::Result<Vec<u8>> {
+        let response = self.http
+            .get(url)
+            .timeout(IMAGE_TIMEOUT)
+            .send().await?
+            .error_for_status()?;
+
+        Ok(response.bytes().await?.to_vec())
     }
 
     /// Downloads the DID document of `did`.

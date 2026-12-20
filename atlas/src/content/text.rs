@@ -4,7 +4,7 @@ use anyhow::{anyhow, Context};
 use candle_core::{DType, Device, Tensor};
 use candle_nn::VarBuilder;
 use candle_transformers::models::bert::{BertModel, Config};
-use rayon::{ThreadPool, ThreadPoolBuilder};
+use rayon::ThreadPool;
 use tokenizers::{Tokenizer, TruncationParams};
 
 pub const TEXT_DIMENSIONS: usize = 384;
@@ -24,8 +24,6 @@ const MIN_LETTERS: usize = 25;
 pub struct TextModel {
     model: BertModel,
     tokenizer: Tokenizer,
-
-    /// By default, `candle` uses all cores. We only want to use one.
     thread_pool: ThreadPool
 }
 
@@ -52,9 +50,7 @@ impl TextModel {
             .with_truncation(Some(TruncationParams { max_length: MAX_TOKENS, ..Default::default() }))
             .map_err(|err| anyhow!("Could not set up the tokenizer: {err}"))?;
 
-        let thread_pool = ThreadPoolBuilder::new().num_threads(1).build()?;
-
-        Ok(TextModel { model, tokenizer, thread_pool })
+        Ok(TextModel { model, tokenizer, thread_pool: super::single_threaded_pool()? })
     }
 
     /// Returns the normalized vector of the given text, or `None` if it's too short.
