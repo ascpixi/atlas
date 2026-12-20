@@ -82,6 +82,7 @@ impl StreamArgs {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Captures posts, likes, and other events from Jetstream.
     Ingest {
         #[command(flatten)]
         stream: StreamArgs,
