@@ -9,6 +9,7 @@ use log::LevelFilter;
 
 mod atproto;
 mod capture;
+mod content;
 mod feedback;
 mod ingest;
 mod jetstream;
@@ -100,6 +101,10 @@ enum Command {
         #[arg(long)]
         model: PathBuf,
 
+        /// The directory of the text model.
+        #[arg(long)]
+        text_model: PathBuf,
+
         /// The public hostname of the server, e.g. "atlas.ascpixi.dev".
         #[arg(long)]
         hostname: String,
@@ -166,6 +171,7 @@ async fn main() -> anyhow::Result<()> {
         Command::Serve {
             stream,
             model,
+            text_model,
             hostname,
             publisher,
             feed_rkey,
@@ -184,6 +190,7 @@ async fn main() -> anyhow::Result<()> {
                     appview: "https://public.api.bsky.app".to_string()
                 },
                 model_directory: model,
+                text_model_directory: text_model,
                 hostname,
                 publisher_did: publisher,
                 feed_rkey,

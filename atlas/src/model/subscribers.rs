@@ -16,6 +16,9 @@ const MORE_WEIGHT: f32 = 2.0;
 /// How many "show less like this" posts we remember (this follows an LRU eviction policy).
 const MAX_LESS: usize = 32;
 
+/// How many liked posts to compare other posts to.
+const MAX_RECENT_LIKES: usize = 300;
+
 /// How long to mute an author for after a "show less like this" on one of their posts.
 const LESS_MUTE_US: u64 = 3 * 24 * 3_600_000_000;
 
@@ -83,6 +86,10 @@ pub struct Subscriber {
     #[serde(default)]
     liked: HashMap<String, u64>,
 
+    /// The AT URIs of the last posts they liked, oldest first. Unlike `liked`, these can be of any age.
+    #[serde(default)]
+    pub recent_likes: VecDeque<String>,
+
     /// The AT URIs of recently seen posts, along with when they were seen.
     #[serde(default)]
     seen: HashMap<String, u64>,
@@ -133,6 +140,13 @@ impl Subscriber {
 
         subscriber.authors.retain(|_, weight| *weight >= IN_NETWORK_MIN_WEIGHT);
         subscriber.set_interests(interests);
+        subscriber.recent_likes = likes
+            .iter()
+            .take(MAX_RECENT_LIKES)
+            .rev()
+            .map(|like| like.post.clone())
+            .collect();
+
         subscriber
     }
 
@@ -148,6 +162,14 @@ impl Subscriber {
         let mut interests = self.interests();
         vector::add_scaled(&mut interests, direction, weight);
         self.set_interests(interests);
+    }
+
+    fn add_recent_like(&mut self, post: &str) {
+        self.recent_likes.push_back(post.to_string());
+
+        if self.recent_likes.len() > MAX_RECENT_LIKES {
+            self.recent_likes.pop_front();
+        }
     }
 
     pub fn record_like(&mut self, post: &str, author: &str, embedding: Option<&Vector>, time_us: u64) {
@@ -173,6 +195,7 @@ impl Subscriber {
 
         self.set_interests(interests);
         self.liked.insert(post.to_string(), time_us);
+        self.add_recent_like(post);
     }
 
     /// Updates what we know about the subscriber after they interact with a post. `post_vector` should
@@ -193,6 +216,7 @@ impl Subscriber {
             Interaction::RequestMore => {
                 self.muted.remove(author);
                 *self.authors.entry(author.to_string()).or_default() += MORE_WEIGHT;
+                self.add_recent_like(post);
 
                 if let Some(post_vector) = post_vector {
                     self.add_interest(post_vector, MORE_WEIGHT);

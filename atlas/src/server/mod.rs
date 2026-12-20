@@ -8,9 +8,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{bail, Context};
-use tokio::sync::watch;
+use tokio::sync::{watch, Notify};
 
 use crate::atproto::{AtprotoClient, AtprotoEndpoints};
+use crate::content::text::TextModel;
+use crate::content::ContentStore;
 use crate::feedback::FeedbackLog;
 use crate::ingest::{self, IngestOptions};
 use crate::model::embeddings::Embeddings;
@@ -23,6 +25,7 @@ use auth::Verifier;
 use state::AppState;
 
 mod auth;
+mod reader;
 mod state;
 mod xrpc;
 
@@ -41,6 +44,7 @@ pub struct ServeOptions {
     pub ingest: IngestOptions,
     pub endpoints: AtprotoEndpoints,
     pub model_directory: PathBuf,
+    pub text_model_directory: PathBuf,
 
     /// The public hostname of the server, e.g. `atlas.ascpixi.dev`.
     pub hostname: String,
@@ -69,6 +73,8 @@ pub async fn run(options: ServeOptions) -> anyhow::Result<()> {
     let embeddings = Arc::new(Embeddings::load(&options.model_directory)?);
     log::info!("Loaded the embeddings of {} authors.", embeddings.len());
 
+    let text_model = TextModel::load(&options.text_model_directory)?;
+
     let mut ingest_options = options.ingest;
     let data_directory = ingest_options.data_directory.clone();
     let window_start_us = util::now_us().saturating_sub(options.window.as_micros() as u64);
@@ -86,8 +92,11 @@ pub async fn run(options: ServeOptions) -> anyhow::Result<()> {
     let state = Arc::new(AppState {
         model: model.into(),
         embeddings,
+        text_model,
+        content: ContentStore::default().into(),
         subscribers: subscribers.into(),
         imports: HashMap::new().into(),
+        subscriber_added: Notify::new(),
         sessions: HashMap::new().into(),
         feedback: FeedbackLog::open(&data_directory.join("feedback"), options.max_feedback_bytes)?,
         client: AtprotoClient::new(options.endpoints),
@@ -111,6 +120,7 @@ pub async fn run(options: ServeOptions) -> anyhow::Result<()> {
     log::info!("Serving {} on http://{}.", state.feed_uri, options.listen);
 
     let maintenance = tokio::spawn(run_maintenance(state.clone()));
+    let reader = tokio::spawn(state.clone().read_ahead());
     let (stop_sender, mut stop_receiver) = watch::channel(false);
 
     let server = axum::serve(listener, xrpc::router(state.clone()))
@@ -128,6 +138,7 @@ pub async fn run(options: ServeOptions) -> anyhow::Result<()> {
 
     let (server_result, ingest_result) = tokio::join!(server.into_future(), ingest);
     maintenance.abort();
+    reader.abort();
 
     let save_result = state.save_subscribers();
     let feedback_result = state.feedback.close();

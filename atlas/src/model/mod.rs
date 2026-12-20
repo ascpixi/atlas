@@ -8,6 +8,7 @@ use crate::jetstream::{Event, EventKind, Operation};
 
 pub mod embeddings;
 pub mod rank;
+pub mod rerank;
 pub mod subscribers;
 pub mod tid;
 pub mod vector;
@@ -342,6 +343,10 @@ impl Model {
 
     pub fn posts(&self) -> impl Iterator<Item = (&PostKey, &Post)> {
         self.posts.iter()
+    }
+
+    pub fn post(&self, key: PostKey) -> Option<&Post> {
+        self.posts.get(&key)
     }
 
     pub fn actor_id(&self, did: &str) -> Option<ActorId> {

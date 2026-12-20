@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fmt;
 use std::time::Duration;
 
@@ -26,6 +27,9 @@ const DID_DOCUMENT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long we wait for a single page of records before giving up.
 const LIST_RECORDS_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// How long we wait for the AppView to return posts before giving up.
+const GET_POSTS_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// How long we wait for a full repository download before giving up.
 /// Some repositories take up tens of megabytes, and some PDSes are quite slow.
@@ -163,6 +167,37 @@ impl ListedLike {
     }
 }
 
+#[derive(serde::Deserialize)]
+struct GetPostsResponse {
+    posts: Vec<PostView>
+}
+
+#[derive(serde::Deserialize)]
+struct PostView {
+    uri: String,
+    record: serde_json::Value,
+    embed: Option<serde_json::Value>
+}
+
+impl PostView {
+    /// Returns the text of the post, along with the text of the post it quotes or the title of its link.
+    fn full_text(&self) -> String {
+        let text = self.record["text"].as_str().unwrap_or_default();
+
+        let embedded_text = self.embed.as_ref().and_then(|embed| {
+            ["/record/value/text", "/record/record/value/text", "/external/title"]
+                .iter()
+                .find_map(|pointer| embed.pointer(pointer)?.as_str())
+        });
+
+        match embedded_text {
+            Some(embedded_text) if !text.is_empty() => format!("{text} | {embedded_text}"),
+            Some(embedded_text) => embedded_text.to_string(),
+            None => text.to_string()
+        }
+    }
+}
+
 /// Represents endpoints the `AtprotoClient` makes requests to.
 pub struct AtprotoEndpoints {
     /// The relay to fall back to when we can't reach a PDS.
@@ -171,7 +206,7 @@ pub struct AtprotoEndpoints {
     /// The directory to use when resolving `did:plc` DIDs.
     pub plc_directory: String,
 
-    /// The AppView to use when resolving handles.
+    /// The AppView to use when resolving handles and downloading posts.
     pub appview: String
 }
 
@@ -206,6 +241,28 @@ impl AtprotoClient {
             .json().await?;
 
         Ok(response.did)
+    }
+
+    /// Returns the text of each post, by its AT URI. If a post does not exist, it will not be present in the returned hashmap.
+    pub async fn get_posts(&self, uris: &[String]) -> anyhow::Result<HashMap<String, String>> {
+        let query: Vec<_> = uris.iter().map(|uri| ("uris", uri)).collect();
+
+        let response: GetPostsResponse = self.http
+            .get(format!("{}/xrpc/app.bsky.feed.getPosts", self.endpoints.appview))
+            .query(&query)
+            .timeout(GET_POSTS_TIMEOUT)
+            .send().await?
+            .error_for_status()?
+            .json().await
+            .context("The AppView returned malformed posts.")?;
+
+        Ok(response.posts
+            .into_iter()
+            .map(|post| {
+                let text = post.full_text();
+                (post.uri, text)
+            })
+            .collect())
     }
 
     /// Downloads the DID document of `did`.

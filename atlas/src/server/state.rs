@@ -4,13 +4,16 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parking_lot::{Mutex, RwLock};
-use tokio::sync::watch;
+use tokio::sync::{watch, Notify};
 
 use crate::atproto::{AtUri, AtprotoClient};
+use crate::content::text::TextModel;
+use crate::content::ContentStore;
 use crate::feedback::FeedbackLog;
 use crate::jetstream::{Event, EventKind, Operation};
 use crate::model::embeddings::Embeddings;
-use crate::model::rank::{self, RankOptions, Source};
+use crate::model::rank::{self, Pick, RankOptions, Source};
+use crate::model::rerank::{rerank, Candidate};
 use crate::model::subscribers::{ImportedLike, Interaction, Subscriber};
 use crate::model::Model;
 use crate::util;
@@ -52,6 +55,8 @@ pub struct FeedItem {
 pub struct AppState {
     pub model: RwLock<Model>,
     pub embeddings: Arc<Embeddings>,
+    pub text_model: TextModel,
+    pub content: RwLock<ContentStore>,
 
     /// All subscribers, by their DID.
     pub subscribers: Mutex<HashMap<String, Subscriber>>,
@@ -59,6 +64,9 @@ pub struct AppState {
     /// The subscribers whose likes are still being imported, by their DID. The value changes to `true`
     /// when we're done.
     pub imports: Mutex<HashMap<String, watch::Receiver<bool>>>,
+
+    /// Wakes up the reader when there's a new subscriber.
+    pub subscriber_added: Notify,
 
     /// The current session of each viewer, by their DID. Everyone who is logged out shares the one
     /// under `None`.
@@ -107,6 +115,12 @@ impl AppState {
             subscriber.last_request_us + REMEMBER_SUBSCRIBERS_US >= now_us
         });
 
+        let read_posts = {
+            let mut content = self.content.write();
+            content.sweep(now_us);
+            content.len()
+        };
+
         self.sessions.lock().retain(|_, session| session.created_at.elapsed() < SESSION_DURATION);
 
         if let Err(err) = self.save_subscribers() {
@@ -114,7 +128,7 @@ impl AppState {
         }
 
         log::info!(
-            "The model has {} accounts and {} posts, {} of which can be recommended.",
+            "The model has {} accounts and {} posts, {} of which can be recommended. We know the content of {read_posts} posts.",
             size.accounts,
             size.posts,
             size.recommendable_posts
@@ -191,6 +205,7 @@ impl AppState {
         let mut subscribers = self.subscribers.lock();
         subscribers.insert(did.to_string(), subscriber);
         self.imports.lock().remove(did);
+        self.subscriber_added.notify_one();
     }
 
     /// Returns the feed that the viewer is currently scrolling through, if there is one.
@@ -227,10 +242,16 @@ impl AppState {
 
         let model = self.model.read();
         let rank_viewer = subscriber
+            .as_ref()
             .map(|subscriber| subscriber.viewer(&model, model.now_us()))
             .unwrap_or_default();
 
-        let items: Vec<_> = rank::rank(&model, &rank_viewer, &self.rank)
+        let mut picks = rank::rank(&model, &rank_viewer, &self.rank);
+        if let Some(subscriber) = &subscriber {
+            picks = self.rerank(&model, picks, subscriber);
+        }
+
+        let items: Vec<_> = picks
             .into_iter()
             .map(|pick| FeedItem {
                 post: model.post_uri(pick.post),
@@ -247,6 +268,23 @@ impl AppState {
         );
 
         items
+    }
+
+    fn rerank(&self, model: &Model, picks: Vec<Pick>, subscriber: &Subscriber) -> Vec<Pick> {
+        let posts: Vec<_> = picks.iter().map(|pick| model.post_uri(pick.post)).collect();
+        let similarities = self.content.read().similarities(&posts, subscriber.recent_likes.iter());
+
+        let candidates = picks
+            .into_iter()
+            .zip(similarities)
+            .map(|(pick, similarity)| Candidate {
+                pick,
+                similarity,
+                likes: model.post(pick.post).map_or(0, |post| post.likes)
+            })
+            .collect();
+
+        rerank(candidates)
     }
 
     pub fn record_interaction(&self, viewer: &str, interaction: Interaction, post: &str, time_us: u64) {
