@@ -7,6 +7,7 @@ use crate::atproto::{AtUri, POST_COLLECTION};
 use crate::jetstream::{Event, EventKind, Operation};
 
 pub mod embeddings;
+pub mod rank;
 pub mod tid;
 pub mod vector;
 
