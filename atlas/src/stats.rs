@@ -15,7 +15,7 @@ const DAILY_STATS_FILE_NAME: &str = "daily-stats.ndjson";
 
 /// Event counts, indexed by `EventKind` then by `Operation`
 #[derive(Default, Clone, Copy)]
-struct Counts([[u64; 2]; EventKind::ALL.len()]);
+struct Counts([[u64; 3]; EventKind::ALL.len()]);
 
 impl Counts {
     fn add(&mut self, kind: EventKind, op: Operation) {
@@ -55,6 +55,7 @@ struct DaySummary {
     date: NaiveDate,
     complete: bool,
     created: BTreeMap<&'static str, u64>,
+    updated: BTreeMap<&'static str, u64>,
     deleted: BTreeMap<&'static str, u64>,
     distinct_likers: usize,
     distinct_liked_posts: usize,
@@ -206,6 +207,7 @@ impl Stats {
             date,
             complete: day_ended && self.day.observed_from_start,
             created: self.day.counts.by_kind(Operation::Create).into_iter().collect(),
+            updated: self.day.counts.by_kind(Operation::Update).into_iter().collect(),
             deleted: self.day.counts.by_kind(Operation::Delete).into_iter().collect(),
             distinct_likers: self.day.likers.len(),
             distinct_liked_posts: self.day.liked_posts.len(),

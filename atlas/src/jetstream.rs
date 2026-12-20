@@ -79,6 +79,11 @@ impl EventKind {
 #[serde(rename_all = "lowercase")]
 pub enum Operation {
     Create,
+
+    /// The record was replaced with a new version. This is how post edits work - do note that
+    /// we get the entire post again, not just what changed.
+    Update,
+
     Delete
 }
 
@@ -91,14 +96,14 @@ pub enum Media {
     External
 }
 
-/// Represents a single record creation or deletion.
+/// Represents a single record creation, update or deletion.
 /// This struct only carries the data Atlas needs, and does not represent ALL data Bluesky hands us.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Event {
     /// When Jetstream received the event, as a Unix timestamp in microseconds.
     pub time_us: u64,
 
-    /// The DID of the account that created or deleted the record.
+    /// The DID of the account that created, updated or deleted the record.
     pub did: String,
 
     pub kind: EventKind,
@@ -192,7 +197,7 @@ struct PostRecord {
 /// Represents the reason why a Jetstream message didn't turn into an `Event`.
 #[derive(Debug)]
 pub enum Skipped {
-    /// The message is valid, but it's not something we track (e.g. an identity change or a record update)
+    /// The message is valid, but it's not something we track (e.g. an identity change)
     Irrelevant,
 
     /// The message or its record doesn't match the schema we expect.
@@ -213,11 +218,9 @@ pub fn parse_message(message: &str, include_text: bool) -> Result<Event, Skipped
 
     let op = match commit.operation {
         "create" => Operation::Create,
+        "update" => Operation::Update,
         "delete" => Operation::Delete,
-
-        // Bluesky posts can't be edited, and the other records we track have no reason to
-        // be updated either.
-        _ => return Err(Skipped::Irrelevant)
+        _ => return Err(Skipped::Malformed)
     };
 
     let mut event = Event {
