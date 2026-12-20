@@ -5,6 +5,7 @@ edition = "2021"
 
 [dependencies]
 anyhow = "1.0.105"
+axum = "0.8.9"
 chrono = { version = "0.4.38", features = ["serde"] }
 clap = { version = "4.5.20", features = ["cargo", "derive"] }
 fern = "0.7.0"
@@ -12,6 +13,7 @@ futures = { version = "0.3.31", features = ["io-compat"] }
 half = "2.7.1"
 libipld = "0.16.0"
 log = "0.4.22"
+parking_lot = "0.12.3"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "stream", "gzip", "query", "rustls", "http2"] }
 rs-car = "0.4.1"
 serde = { version = "1.0.214", features = ["derive"] }

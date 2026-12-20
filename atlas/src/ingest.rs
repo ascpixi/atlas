@@ -38,7 +38,7 @@ pub struct IngestOptions {
     pub start_cursor: Option<u64>
 }
 
-pub async fn run(options: IngestOptions) -> anyhow::Result<()> {
+pub async fn run(options: IngestOptions, mut on_event: impl FnMut(&Event)) -> anyhow::Result<()> {
     std::fs::create_dir_all(&options.data_directory)
         .with_context(|| format!("Could not create the data directory {}.", options.data_directory.display()))?;
 
@@ -71,7 +71,15 @@ pub async fn run(options: IngestOptions) -> anyhow::Result<()> {
         let connected_at = Instant::now();
 
         let stream_result = tokio::select! {
-            result = stream_events(instance, &mut cursor, &mut stats, capture_queue.as_ref(), options.include_text) => result,
+            result = stream_events(
+                instance,
+                &mut cursor,
+                &mut stats,
+                capture_queue.as_ref(),
+                options.include_text,
+                &mut on_event
+            ) => result,
+
             _ = util::shutdown_signal() => break
         };
 
@@ -119,7 +127,8 @@ async fn stream_events(
     cursor: &mut Option<u64>,
     stats: &mut Stats,
     capture_queue: Option<&mpsc::Sender<Event>>,
-    include_text: bool
+    include_text: bool,
+    on_event: &mut impl FnMut(&Event)
 ) -> anyhow::Result<()> {
     let mut request = jetstream::subscribe_url(instance, *cursor).into_client_request()?;
     request.headers_mut().insert(USER_AGENT, HeaderValue::from_static(util::USER_AGENT));
@@ -144,6 +153,7 @@ async fn stream_events(
             Ok(event) => {
                 stats.record(&event, text.len());
                 *cursor = Some(event.time_us);
+                on_event(&event);
 
                 if let Some(capture_queue) = capture_queue {
                     capture_queue.send(event).await.context("The capture thread has stopped.")?;

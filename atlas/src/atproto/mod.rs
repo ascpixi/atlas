@@ -2,6 +2,7 @@ use std::fmt;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context};
+use chrono::{DateTime, Utc};
 use futures::TryStreamExt;
 use reqwest::header::{ACCEPT_ENCODING, USER_AGENT};
 
@@ -13,6 +14,15 @@ pub mod repo;
 
 /// The collection (NSID) that all posts live in.
 pub const POST_COLLECTION: &str = "app.bsky.feed.post";
+
+/// The collection (NSID) that all likes live in.
+const LIKE_COLLECTION: &str = "app.bsky.feed.like";
+
+/// The most records `com.atproto.repo.listRecords` can return at once.
+const MAX_LISTED_RECORDS: usize = 100;
+
+/// How long we wait for a single page of records before giving up.
+const LIST_RECORDS_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// How long we wait for a full repository download before giving up.
 /// Some repositories take up tens of megabytes, and some PDSes are quite slow.
@@ -82,6 +92,34 @@ struct DidDocument {
     service: Vec<DidDocumentService>
 }
 
+#[derive(serde::Deserialize)]
+struct ListRecordsResponse {
+    cursor: Option<String>,
+    records: Vec<ListedRecord>
+}
+
+#[derive(serde::Deserialize)]
+struct ListedRecord {
+    value: serde_json::Value
+}
+
+/// Represents a like of a post, as listed by a PDS.
+pub struct ListedLike {
+    pub post: AtUri,
+    pub created_at: DateTime<Utc>
+}
+
+impl ListedLike {
+    /// Returns `None` if the record is malformed, or if it's a like of something else (e.g. a feed).
+    fn from_record(record: &ListedRecord) -> Option<ListedLike> {
+        let subject = record.value.pointer("/subject/uri")?.as_str()?;
+        let post = AtUri::parse(subject).filter(|uri| uri.collection == POST_COLLECTION)?;
+        let created_at = DateTime::parse_from_rfc3339(record.value.get("createdAt")?.as_str()?).ok()?;
+
+        Some(ListedLike { post, created_at: created_at.to_utc() })
+    }
+}
+
 /// Represents endpoints the `AtprotoClient` makes requests to.
 pub struct AtprotoEndpoints {
     /// The relay to fall back to when we can't reach a PDS.
@@ -149,6 +187,47 @@ impl AtprotoClient {
             .find(|service| service.id.ends_with("#atproto_pds"))
             .map(|service| service.endpoint)
             .ok_or_else(|| anyhow!("The DID document of {did} does not list a PDS."))
+    }
+
+    /// Returns up to `limit` of the newest likes of `did`.
+    pub async fn list_recent_likes(&self, did: &str, limit: usize) -> anyhow::Result<Vec<ListedLike>> {
+        let pds = self.resolve_pds(did).await?;
+        let page_size = MAX_LISTED_RECORDS.to_string();
+
+        let mut likes = Vec::new();
+        let mut cursor: Option<String> = None;
+
+        while likes.len() < limit {
+            let mut query = vec![
+                ("repo", did),
+                ("collection", LIKE_COLLECTION),
+                ("limit", &page_size)
+            ];
+
+            if let Some(cursor) = &cursor {
+                query.push(("cursor", cursor));
+            }
+
+            let page: ListRecordsResponse = self.http
+                .get(format!("{pds}/xrpc/com.atproto.repo.listRecords"))
+                .query(&query)
+                .timeout(LIST_RECORDS_TIMEOUT)
+                .send().await?
+                .error_for_status()?
+                .json().await
+                .with_context(|| format!("The PDS of {did} returned a malformed list of likes."))?;
+
+            likes.extend(page.records.iter().filter_map(ListedLike::from_record));
+
+            if page.cursor.is_none() || page.records.is_empty() {
+                break;
+            }
+
+            cursor = page.cursor;
+        }
+
+        likes.truncate(limit);
+        Ok(likes)
     }
 
     /// Downloads the full repository of `did` from the given PDS or relay.

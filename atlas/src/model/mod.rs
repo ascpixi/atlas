@@ -36,6 +36,15 @@ pub fn like_decay() -> f32 {
 /// Represents an account. Do note that these are different each time Atlas is started.
 pub type ActorId = u32;
 
+/// Represents how much data the model is holding.
+pub struct ModelSize {
+    pub accounts: usize,
+    pub posts: usize,
+
+    /// How many posts have enough likes to be recommended.
+    pub recommendable_posts: usize
+}
+
 /// Represents a post, where `tid` is its record key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PostKey {
@@ -320,6 +329,14 @@ impl Model {
             self.actor_ids.remove(&actor.did);
             *actor = Actor { did: Arc::from(""), embedding_row: None, interests: None, last_active_us: 0 };
             self.free_actor_ids.push(id as ActorId);
+        }
+    }
+
+    pub fn size(&self) -> ModelSize {
+        ModelSize {
+            accounts: self.actor_ids.len(),
+            posts: self.posts.len(),
+            recommendable_posts: self.posts.values().filter(|post| post.likers_sum().is_some()).count()
         }
     }
 

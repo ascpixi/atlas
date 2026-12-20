@@ -14,6 +14,19 @@ pub fn http_headers(items: &[(HeaderName, &str)]) -> HeaderMap {
     headers
 }
 
+/// Returns the current time, as a Unix timestamp in microseconds.
+pub fn now_us() -> u64 {
+    chrono::Utc::now().timestamp_micros() as u64
+}
+
+/// Returns a random ID, e.g. `9f86d081884c7d65`. Do NOT use this for anything security-related.
+pub fn random_id() -> String {
+    use std::hash::{BuildHasher, RandomState};
+
+    // Each `RandomState` has different random keys, so even hashing nothing results in a random number.
+    format!("{:016x}", RandomState::new().hash_one(()))
+}
+
 /// Completes when the process is asked to stop (Ctrl-C or Ctrl-Break)
 pub async fn shutdown_signal() {
     #[cfg(unix)]

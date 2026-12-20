@@ -1,9 +1,10 @@
 use std::fs::{self, File};
-use std::io::{BufWriter, Write};
+use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 use chrono::{DateTime, NaiveDateTime, Utc};
+use serde::Serialize;
 
 use crate::jetstream::Event;
 
@@ -58,19 +59,25 @@ impl Capture {
     }
 
     pub fn write(&mut self, event: &Event) -> anyhow::Result<()> {
-        let hour = event.time_us / MICROSECONDS_PER_HOUR;
+        self.write_record(event.time_us, event)
+    }
+
+    /// Writes anything that can be serialized, and that happened at `time_us`. Records should be written
+    /// from the oldest to the newest.
+    pub fn write_record(&mut self, time_us: u64, record: &impl Serialize) -> anyhow::Result<()> {
+        let hour = time_us / MICROSECONDS_PER_HOUR;
 
         let is_new_hour = self.current.as_ref().is_none_or(|file| file.hour != hour);
         if is_new_hour {
             self.finish_current()?;
-            self.current = Some(self.create_file(event.time_us)?);
+            self.current = Some(self.create_file(time_us)?);
         }
 
         let file = self.current.as_mut().expect("A capture file was opened above.");
 
-        serde_json::to_writer(&mut file.encoder, event)?;
+        serde_json::to_writer(&mut file.encoder, record)?;
         file.encoder.write_all(b"\n")?;
-        file.last_time_us = event.time_us;
+        file.last_time_us = time_us;
 
         Ok(())
     }
@@ -115,6 +122,33 @@ impl Capture {
 
         Ok(())
     }
+}
+
+/// Returns the paths of all complete capture files, along with when they start, oldest first.
+pub fn complete_files(directory: &Path) -> anyhow::Result<Vec<(u64, PathBuf)>> {
+    if !directory.exists() {
+        return Ok(Vec::new());
+    }
+
+    let mut files = Vec::new();
+    for name in capture_files(directory, COMPLETE_SUFFIX)? {
+        let time_text = &name[FILE_PREFIX.len()..name.len() - COMPLETE_SUFFIX.len()];
+
+        if let Some(start_us) = parse_file_time(time_text) {
+            files.push((start_us, directory.join(name)));
+        }
+    }
+
+    Ok(files)
+}
+
+/// Reads all events from a complete capture file.
+pub fn read_events(path: &Path) -> anyhow::Result<impl Iterator<Item = anyhow::Result<Event>>> {
+    let file = File::open(path)
+        .with_context(|| format!("Could not open the capture file {}.", path.display()))?;
+
+    let reader = BufReader::new(zstd::Decoder::new(file)?);
+    Ok(reader.lines().map(|line| Ok(serde_json::from_str(&line?)?)))
 }
 
 fn format_file_time(time_us: u64) -> String {
