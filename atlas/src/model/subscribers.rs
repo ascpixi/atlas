@@ -94,9 +94,9 @@ pub struct Subscriber {
     #[serde(default)]
     seen: HashMap<String, u64>,
 
-    /// The vectors of posts they asked to see less of, oldest first.
+    /// The AT URIs of the last posts they asked to see less of, oldest first.
     #[serde(default)]
-    less: VecDeque<Vec<f32>>,
+    pub recent_less: VecDeque<String>,
 
     /// The authors we shouldn't recommend, along with when to unmute them.
     #[serde(default)]
@@ -227,13 +227,10 @@ impl Subscriber {
                 self.authors.remove(author);
                 self.muted.insert(author.to_string(), time_us + LESS_MUTE_US);
                 self.seen.insert(post.to_string(), time_us);
+                self.recent_less.push_back(post.to_string());
 
-                if let Some(post_vector) = post_vector {
-                    self.less.push_back(post_vector.to_vec());
-
-                    if self.less.len() > MAX_LESS {
-                        self.less.pop_front();
-                    }
+                if self.recent_less.len() > MAX_LESS {
+                    self.recent_less.pop_front();
                 }
             }
 
@@ -282,8 +279,7 @@ impl Subscriber {
             interests: vector::normalized(&self.interests()),
             authors,
             muted,
-            excluded,
-            less: self.less.iter().filter_map(|values| vector::from_slice(values)).collect()
+            excluded
         }
     }
 }

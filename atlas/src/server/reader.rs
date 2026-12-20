@@ -136,7 +136,11 @@ impl AppState {
                 .collect()
         };
 
-        let posts = subscriber.recent_likes.into_iter().chain(candidates).collect();
+        let posts = subscriber.recent_likes
+            .into_iter()
+            .chain(subscriber.recent_less)
+            .chain(candidates)
+            .collect();
         self.content.write().filter_unread(posts, util::now_us())
     }
 }

@@ -12,12 +12,6 @@ const CANDIDATES_PER_SLOT: usize = 10;
 /// How much more important the author of an in-network post is than its popularity.
 const IN_NETWORK_AUTHOR_SCALE: f32 = 1000.0;
 
-/// Posts that are at least this similar to one the viewer asked to see less of are pushed down.
-const LESS_SIMILARITY_THRESHOLD: f32 = 0.5;
-
-/// How far to push down said posts. The more similar they are, the bigger the penalty.
-const LESS_PENALTY: f32 = 2.0;
-
 /// Represents the reason why a post is in the feed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -44,10 +38,7 @@ pub struct Viewer {
     pub muted: HashSet<ActorId>,
 
     /// The posts the viewer has already seen or liked.
-    pub excluded: HashSet<PostKey>,
-
-    /// The normalized vectors of posts the viewer asked to see less of.
-    pub less: Vec<Vector>
+    pub excluded: HashSet<PostKey>
 }
 
 pub struct RankOptions {
@@ -116,15 +107,7 @@ pub fn rank(model: &Model, viewer: &Viewer, options: &RankOptions) -> Vec<Pick> 
     };
 
     let in_network = in_network.into_sorted(Source::InNetwork);
-    let mut out_of_network = out_of_network.into_sorted(out_of_network_source);
-
-    if !viewer.less.is_empty() {
-        for pick in &mut out_of_network {
-            pick.score -= less_penalty(model, pick.post, &viewer.less);
-        }
-
-        out_of_network.sort_by(|a, b| b.score.total_cmp(&a.score));
-    }
+    let out_of_network = out_of_network.into_sorted(out_of_network_source);
 
     blend(in_network, out_of_network, options)
 }
@@ -136,19 +119,6 @@ fn is_eligible(reply: Reply, is_in_network: bool, viewer: &Viewer) -> bool {
         Reply::None => true,
         Reply::To(parent) => is_in_network && parent.is_some_and(|parent| viewer.authors.contains_key(&parent))
     }
-}
-
-fn less_penalty(model: &Model, post: PostKey, less: &[Vector]) -> f32 {
-    let Some(post_vector) = model.post_vector(post) else {
-        return 0.0;
-    };
-
-    let closest = less
-        .iter()
-        .map(|less| vector::dot(less, &post_vector))
-        .fold(f32::MIN, f32::max);
-
-    (closest - LESS_SIMILARITY_THRESHOLD).max(0.0) * LESS_PENALTY
 }
 
 /// Mixes two ranked lists of posts into one feed. The same author never appears twice in a row.

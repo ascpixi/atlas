@@ -5,6 +5,15 @@ const CONTENT_WEIGHT: f32 = 1.0;
 const POPULARITY_WEIGHT: f32 = 0.5;
 const CONTENTION_WEIGHT: f32 = -0.3;
 
+/// How far to push down posts similar to the ones the viewer asked to see less of.
+const LESS_PENALTY: f32 = 3.0;
+
+/// The share of the feed that a single "show less like this" can push down.
+const LESS_SHARE: f32 = 0.01;
+
+/// How similar a post has to be for us to push it down.
+const LESS_MIN_SIMILARITY: f32 = 0.4;
+
 /// The most posts a single author can have in the feed.
 const MAX_POSTS_PER_AUTHOR: usize = 2;
 
@@ -17,6 +26,9 @@ pub struct Candidate {
 
     /// How similar the post is to the ones the viewer liked.
     pub similarity: f32,
+
+    /// How similar the post is to each of the ones the viewer asked to see less of.
+    pub less_similarities: Vec<f32>,
 
     pub likes: u32,
 
@@ -42,6 +54,8 @@ pub fn rerank(candidates: Vec<Candidate>) -> Vec<Pick> {
         candidates.iter().map(|candidate| candidate.contention.unwrap_or(average_contention)).collect()
     );
 
+    let penalties = less_penalties(&candidates);
+
     let mut picks: Vec<_> = candidates
         .into_iter()
         .enumerate()
@@ -49,13 +63,37 @@ pub fn rerank(candidates: Vec<Candidate>) -> Vec<Pick> {
             score: order[index]
                 + CONTENT_WEIGHT * content[index]
                 + POPULARITY_WEIGHT * popularity[index]
-                + CONTENTION_WEIGHT * contention[index],
+                + CONTENTION_WEIGHT * contention[index]
+                - LESS_PENALTY * penalties[index],
             ..candidate.pick
         })
         .collect();
 
     picks.sort_by(|a, b| b.score.total_cmp(&a.score));
     spread_out_authors(picks)
+}
+
+/// Returns how much to push down each post, from 0 to 1. Every "show less like this" only affects the few
+/// posts closest to it.
+fn less_penalties(candidates: &[Candidate]) -> Vec<f32> {
+    let mut penalties: Vec<f32> = vec![0.0; candidates.len()];
+    let less_count = candidates.first().map_or(0, |candidate| candidate.less_similarities.len());
+    let affected_count = (candidates.len() as f32 * LESS_SHARE).round().max(1.0) as usize;
+
+    for less in 0..less_count {
+        let similarity = |index: usize| candidates[index].less_similarities[less];
+        let mut closest: Vec<_> = (0..candidates.len()).collect();
+        closest.sort_by(|&a, &b| similarity(b).total_cmp(&similarity(a)));
+
+        for (position, &index) in closest.iter().take(affected_count).enumerate() {
+            if similarity(index) >= LESS_MIN_SIMILARITY {
+                let penalty = 1.0 - position as f32 / affected_count as f32;
+                penalties[index] = penalties[index].max(penalty);
+            }
+        }
+    }
+
+    penalties
 }
 
 /// Scales the values to have a mean of 0 and a standard deviation of 1. For identical vectors, returns 0 for each value.
@@ -100,21 +138,31 @@ mod tests {
         Pick { post: PostKey { author, tid: 0 }, source: Source::OutOfNetwork, score: 0.0 }
     }
 
+    fn candidate(author: ActorId) -> Candidate {
+        Candidate { pick: pick(author), similarity: 0.1, less_similarities: Vec::new(), likes: 5, contention: None }
+    }
+
     #[test]
     fn moves_similar_posts_up() {
-        let candidates = (0..20)
-            .map(|author| Candidate {
-                pick: pick(author),
-                similarity: if author == 10 { 0.9 } else { 0.1 },
-                likes: 5,
-                contention: None
-            })
-            .collect();
+        let mut candidates: Vec<_> = (0..20).map(candidate).collect();
+        candidates[10].similarity = 0.9;
 
         let picks = rerank(candidates);
         let position = picks.iter().position(|pick| pick.post.author == 10);
 
         assert!(position < Some(10));
+    }
+
+    #[test]
+    fn only_pushes_down_the_closest_posts() {
+        let mut candidates: Vec<_> = (0..20).map(candidate).collect();
+        for (index, candidate) in candidates.iter_mut().enumerate() {
+            candidate.less_similarities = vec![if index == 0 { 0.9 } else { 0.8 }, 0.1];
+        }
+
+        let penalties = less_penalties(&candidates);
+        assert_eq!(penalties[0], 1.0);
+        assert!(penalties[1..].iter().all(|penalty| *penalty == 0.0));
     }
 
     #[test]

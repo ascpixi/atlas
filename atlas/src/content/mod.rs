@@ -80,7 +80,7 @@ impl ContentStore {
     }
 
     /// Compares each post to all of `others`. Skips the ones out of `others` that we haven't read yet.
-    fn similarities(&self, posts: &[String], others: &VecDeque<String>) -> Vec<Vec<f32>> {
+    pub fn similarities(&self, posts: &[String], others: &VecDeque<String>) -> Vec<Vec<f32>> {
         let contents: Vec<_> = posts.iter().map(|post| self.content(post)).collect();
 
         // All vectors are somewhat similar to each other. Subtracting the average one leaves us with what

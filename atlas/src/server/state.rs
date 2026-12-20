@@ -276,14 +276,17 @@ impl AppState {
         let posts: Vec<_> = picks.iter().map(|pick| model.post_uri(pick.post)).collect();
         let content = self.content.read();
         let similarities = content.similarities_to_likes(&posts, &subscriber.recent_likes);
+        let less_similarities = content.similarities(&posts, &subscriber.recent_less);
 
         let candidates = picks
             .into_iter()
             .zip(&posts)
             .zip(similarities)
-            .map(|((pick, post), similarity)| Candidate {
+            .zip(less_similarities)
+            .map(|(((pick, post), similarity), less_similarities)| Candidate {
                 pick,
                 similarity,
+                less_similarities,
                 likes: model.post(pick.post).map_or(0, |post| post.likes),
                 contention: content.contention(post)
             })
