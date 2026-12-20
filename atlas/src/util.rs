@@ -1,4 +1,10 @@
+use std::fs::File;
+use std::io::BufReader;
+use std::path::Path;
+
+use anyhow::Context;
 use reqwest::header::{HeaderMap, HeaderName};
+use serde::de::DeserializeOwned;
 
 /// The user agent Atlas identifies itself with.
 pub const USER_AGENT: &str = "Mozilla/5.0 (compatible; Atlas/0.1; +https://atlas.ascpixi.dev)";
@@ -25,6 +31,27 @@ pub fn random_id() -> String {
 
     // Each `RandomState` has different random keys, so even hashing nothing results in a random number.
     format!("{:016x}", RandomState::new().hash_one(()))
+}
+
+/// Compresses the given JSON and saves it.
+pub fn save_compressed(path: &Path, json: &[u8]) -> anyhow::Result<()> {
+    let temporary_path = path.with_extension("tmp");
+    std::fs::write(&temporary_path, zstd::encode_all(json, zstd::DEFAULT_COMPRESSION_LEVEL)?)?;
+    std::fs::rename(&temporary_path, path)?;
+
+    Ok(())
+}
+
+/// Loads a file saved by `save_compressed`. If it doesn't exist, returns the default value.
+pub fn load_compressed<T: DeserializeOwned + Default>(path: &Path) -> anyhow::Result<T> {
+    if !path.exists() {
+        return Ok(T::default());
+    }
+
+    let file = File::open(path).with_context(|| format!("Could not open {}.", path.display()))?;
+    let reader = BufReader::new(zstd::Decoder::new(file)?);
+
+    serde_json::from_reader(reader).with_context(|| format!("{} is corrupted.", path.display()))
 }
 
 /// Completes when the process is asked to stop (Ctrl-C or Ctrl-Break)

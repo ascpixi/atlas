@@ -1,7 +1,5 @@
 use std::collections::HashMap;
-use std::fs::File;
 use std::future::IntoFuture;
-use std::io::BufReader;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -89,15 +87,21 @@ pub async fn run(options: ServeOptions) -> anyhow::Result<()> {
     ingest_options.start_cursor = Some(last_event_us.unwrap_or(window_start_us));
 
     let subscribers_path = data_directory.join("subscribers.json.zst");
-    let subscribers = load_subscribers(&subscribers_path)?;
+    let subscribers: HashMap<String, Subscriber> = util::load_compressed(&subscribers_path)?;
     log::info!("Loaded {} subscribers.", subscribers.len());
+
+    let content_path = data_directory.join("content.json.zst");
+    let content: ContentStore = util::load_compressed(&content_path).unwrap_or_else(|err| {
+        log::warn!("We'll have to read all posts again: {err:#}");
+        ContentStore::default()
+    });
 
     let state = Arc::new(AppState {
         model: model.into(),
         embeddings,
         text_model,
         image_model,
-        content: ContentStore::default().into(),
+        content: content.into(),
         subscribers: subscribers.into(),
         imports: HashMap::new().into(),
         subscriber_added: Notify::new(),
@@ -114,7 +118,8 @@ pub async fn run(options: ServeOptions) -> anyhow::Result<()> {
             max_per_author: MAX_POSTS_PER_AUTHOR,
             length: FEED_LENGTH
         },
-        subscribers_path
+        subscribers_path,
+        content_path
     });
 
     let listener = tokio::net::TcpListener::bind(options.listen)
@@ -145,11 +150,13 @@ pub async fn run(options: ServeOptions) -> anyhow::Result<()> {
     reader.abort();
 
     let save_result = state.save_subscribers();
+    let save_content_result = state.save_content();
     let feedback_result = state.feedback.close();
 
     server_result.context("The server failed.")?;
     ingest_result?;
     save_result.context("Could not save the subscribers.")?;
+    save_content_result.context("Could not save the content of posts.")?;
     feedback_result
 }
 
@@ -176,17 +183,6 @@ fn replay_captured_events(model: &mut Model, directory: &Path, since_us: u64) ->
     }
 
     Ok(last_event_us)
-}
-
-fn load_subscribers(path: &Path) -> anyhow::Result<HashMap<String, Subscriber>> {
-    if !path.exists() {
-        return Ok(HashMap::new());
-    }
-
-    let file = File::open(path).with_context(|| format!("Could not open {}.", path.display()))?;
-    let reader = BufReader::new(zstd::Decoder::new(file)?);
-
-    serde_json::from_reader(reader).with_context(|| format!("{} is corrupted.", path.display()))
 }
 
 async fn run_maintenance(state: Arc<AppState>) {

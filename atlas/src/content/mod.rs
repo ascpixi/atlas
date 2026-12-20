@@ -1,7 +1,9 @@
 use std::collections::{HashMap, VecDeque};
 
 use rayon::{ThreadPool, ThreadPoolBuilder};
+use serde::{Deserialize, Serialize};
 
+mod base64_vector;
 pub mod image;
 pub mod text;
 
@@ -15,24 +17,27 @@ const CLOSEST_LIKES: usize = 10;
 const REMEMBER_UNUSED_US: u64 = 3_600_000_000;
 
 /// Represents the content of a post. This is empty for posts that don't exist anymore.
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 pub struct PostContent {
     /// This is `None` if the post has no meaningful text.
+    #[serde(with = "base64_vector")]
     pub text: Option<Box<TextVector>>,
 
+    #[serde(with = "base64_vector")]
     pub image: Option<Box<ImageVector>>,
 
     /// How much people argue about the post.
     pub contention: Option<f32>
 }
 
+#[derive(Serialize, Deserialize)]
 struct ReadPost {
     content: PostContent,
     last_used_us: u64
 }
 
 /// Represents the content of all posts we've read, by their AT URI.
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 pub struct ContentStore {
     posts: HashMap<String, ReadPost>
 }
@@ -195,5 +200,19 @@ mod tests {
         assert!(similarities[1] > 0.9);
         assert!(similarities[2] < 0.0);
         assert_eq!(similarities[3], 0.0);
+    }
+
+    #[test]
+    fn survives_being_saved() {
+        let mut store = ContentStore::default();
+        store.insert("post".to_string(), content(Some(3), None), 5);
+
+        let json = serde_json::to_string(&store).unwrap();
+        let loaded: ContentStore = serde_json::from_str(&json).unwrap();
+        let post = &loaded.posts["post"];
+
+        assert_eq!(post.content.text, store.posts["post"].content.text);
+        assert!(post.content.image.is_none());
+        assert_eq!(post.last_used_us, 5);
     }
 }

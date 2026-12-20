@@ -81,7 +81,8 @@ pub struct AppState {
     pub hostname: String,
     pub dev: bool,
     pub rank: RankOptions,
-    pub subscribers_path: PathBuf
+    pub subscribers_path: PathBuf,
+    pub content_path: PathBuf
 }
 
 impl AppState {
@@ -103,7 +104,7 @@ impl AppState {
         }
     }
 
-    /// Forgets old data and saves the subscribers.
+    /// Forgets old data and saves the rest.
     pub fn maintain(&self) {
         let size = {
             let mut model = self.model.write();
@@ -129,6 +130,10 @@ impl AppState {
             log::error!("Could not save the subscribers: {err:#}");
         }
 
+        if let Err(err) = self.save_content() {
+            log::error!("Could not save the content of posts: {err:#}");
+        }
+
         log::info!(
             "The model has {} accounts and {} posts, {} of which can be recommended. We know the content of {read_posts} posts.",
             size.accounts,
@@ -139,13 +144,12 @@ impl AppState {
 
     pub fn save_subscribers(&self) -> anyhow::Result<()> {
         let json = serde_json::to_vec(&*self.subscribers.lock())?;
-        let compressed = zstd::encode_all(&json[..], zstd::DEFAULT_COMPRESSION_LEVEL)?;
+        util::save_compressed(&self.subscribers_path, &json)
+    }
 
-        let temporary_path = self.subscribers_path.with_extension("tmp");
-        std::fs::write(&temporary_path, compressed)?;
-        std::fs::rename(&temporary_path, &self.subscribers_path)?;
-
-        Ok(())
+    pub fn save_content(&self) -> anyhow::Result<()> {
+        let json = serde_json::to_vec(&*self.content.read())?;
+        util::save_compressed(&self.content_path, &json)
     }
 
     /// Creates a subscriber for `did` if there isn't one already. If importing their likes takes too
