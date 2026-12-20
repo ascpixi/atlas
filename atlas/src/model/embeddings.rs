@@ -71,6 +71,11 @@ impl Embeddings {
             .expect("Every row has exactly DIMENSIONS values.")
     }
 
+    /// Returns the embedding of the given author, or `None` if they don't have one.
+    pub fn of(&self, did: &str) -> Option<&Vector> {
+        self.row(did).map(|row| self.vector(row))
+    }
+
     pub fn len(&self) -> usize {
         self.rows.len()
     }

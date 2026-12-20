@@ -42,3 +42,8 @@ pub fn scale(target: &mut Vector, factor: f32) {
         *x *= factor;
     }
 }
+
+/// Converts a slice to a vector. Returns `None` if the vector has an invalid length.
+pub fn from_slice(values: &[f32]) -> Option<Vector> {
+    values.try_into().ok()
+}

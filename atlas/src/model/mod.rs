@@ -8,6 +8,7 @@ use crate::jetstream::{Event, EventKind, Operation};
 
 pub mod embeddings;
 pub mod rank;
+pub mod subscribers;
 pub mod tid;
 pub mod vector;
 
