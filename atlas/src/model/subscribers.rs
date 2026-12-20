@@ -151,6 +151,10 @@ impl Subscriber {
     }
 
     pub fn record_like(&mut self, post: &str, author: &str, embedding: Option<&Vector>, time_us: u64) {
+        if self.liked.contains_key(post) {
+            return;
+        }
+
         let decay = like_decay();
 
         for weight in self.authors.values_mut() {
