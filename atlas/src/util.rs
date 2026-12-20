@@ -14,6 +14,33 @@ pub fn http_headers(items: &[(HeaderName, &str)]) -> HeaderMap {
     headers
 }
 
+/// Completes when the process is asked to stop (Ctrl-C or Ctrl-Break)
+pub async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+
+        let mut terminate = signal(SignalKind::terminate())
+            .expect("Registering a SIGTERM handler should never fail.");
+
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {},
+            _ = terminate.recv() => {}
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        let mut ctrl_break = tokio::signal::windows::ctrl_break()
+            .expect("Registering a Ctrl-Break handler should never fail.");
+
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {},
+            _ = ctrl_break.recv() => {}
+        }
+    }
+}
+
 /// If the given expression matches `Ok(v)`, the macro will result in `$wrap(v)`, where
 /// `$wrap` is the given wrapper function (e.g. `|x| Some(x)`). Otherwise, results in an
 /// `Err($err_msg)`.

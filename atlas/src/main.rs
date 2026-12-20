@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::Context;
 use chrono::Local;
@@ -6,7 +7,13 @@ use clap::{Parser, Subcommand};
 use log::LevelFilter;
 
 mod atproto;
+mod capture;
+mod ingest;
+mod jetstream;
+mod stats;
 mod util;
+
+const BYTES_PER_GIBIBYTE: f64 = 1024.0 * 1024.0 * 1024.0;
 
 #[derive(Parser)]
 #[command(version, about = "A personalized Bluesky feed.")]
@@ -21,6 +28,33 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    Ingest {
+        /// The directory to store captured events and statistics in.
+        #[arg(long, default_value = "./data")]
+        data_dir: PathBuf,
+
+        /// Don't save any events and only measure how many there are.
+        #[arg(long)]
+        no_capture: bool,
+
+        /// Delete the oldest events once they take up more than this many GiB.
+        #[arg(long)]
+        max_capture_gib: Option<f64>,
+
+        /// Don't save the text of posts
+        #[arg(long)]
+        no_text: bool,
+
+        /// How often to log the amount of events, in seconds.
+        #[arg(long, default_value_t = 60)]
+        stats_interval: u64,
+
+        /// The Jetstream instance to use. Can be given multiple times, in which case we switch
+        /// to the next one when a connection fails. Defaults to the ones ran by Bluesky.
+        #[arg(long = "jetstream")]
+        jetstream_instances: Vec<String>
+    },
+
     /// Downloads the repository of an account.
     InspectRepo {
         /// The DID or handle of the account.
@@ -43,6 +77,30 @@ async fn main() -> anyhow::Result<()> {
     setup_logging(&cli.log_dir)?;
 
     match cli.command {
+        Command::Ingest {
+            data_dir,
+            no_capture,
+            max_capture_gib,
+            no_text,
+            stats_interval,
+            jetstream_instances
+        } => {
+            let instances = if jetstream_instances.is_empty() {
+                jetstream::PUBLIC_INSTANCES.iter().map(|instance| instance.to_string()).collect()
+            } else {
+                jetstream_instances
+            };
+
+            ingest::run(ingest::IngestOptions {
+                instances,
+                data_directory: data_dir,
+                capture: !no_capture,
+                max_capture_bytes: max_capture_gib.map(|gib| (gib * BYTES_PER_GIBIBYTE) as u64),
+                include_text: !no_text,
+                stats_interval: Duration::from_secs(stats_interval)
+            }).await
+        }
+
         Command::InspectRepo { actor, relay, plc_directory, appview } => {
             let client = atproto::AtprotoClient::new(atproto::AtprotoEndpoints {
                 relay,

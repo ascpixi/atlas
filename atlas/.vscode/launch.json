@@ -4,12 +4,12 @@
         {
             "type": "lldb",
             "request": "launch",
-            "name": "Debug 'atlas inspect-repo'",
+            "name": "Debug 'atlas ingest'",
             "cargo": {
                 "args": ["build", "--bin=atlas", "--package=atlas"],
                 "filter": { "name": "atlas", "kind": "bin" }
             },
-            "args": ["inspect-repo", "bsky.app"],
+            "args": ["ingest"],
             "cwd": "${workspaceFolder}"
         },
         {
