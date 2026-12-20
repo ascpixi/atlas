@@ -1,4 +1,7 @@
-# 🦋 Atlas
+<p align="center">
+    <img src="etc/banner.png" width="100%" height="auto"> <br>
+</p>
+
 **Atlas** is an experimental, machine-learning-aided Bluesky feed generator, which learns from the preferences of its users via publicly available data.
 
 For details on how our recommendation algorithm is built, check out the [whitepaper](./WHITEPAPER.md)!
