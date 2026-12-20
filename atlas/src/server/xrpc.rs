@@ -3,7 +3,7 @@ use std::sync::Arc;
 use axum::extract::{Query, State};
 use axum::http::header::AUTHORIZATION;
 use axum::http::{HeaderMap, StatusCode};
-use axum::response::{IntoResponse, Response};
+use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
@@ -24,7 +24,7 @@ const SEND_INTERACTIONS: &str = "app.bsky.feed.sendInteractions";
 
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
-        .route("/", get("This is Atlas, a personalized Bluesky feed!"))
+        .route("/", get(Html(include_str!("index.html"))))
         .route("/.well-known/did.json", get(did_document))
         .route("/xrpc/app.bsky.feed.describeFeedGenerator", get(describe_feed_generator))
         .route(&format!("/xrpc/{GET_FEED_SKELETON}"), get(get_feed_skeleton))
