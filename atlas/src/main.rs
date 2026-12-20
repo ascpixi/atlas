@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::Context;
-use chrono::Local;
+use chrono::{DateTime, Local, Utc};
 use clap::{Parser, Subcommand};
 use log::LevelFilter;
 
@@ -52,7 +52,12 @@ enum Command {
         /// The Jetstream instance to use. Can be given multiple times, in which case we switch
         /// to the next one when a connection fails. Defaults to the ones ran by Bluesky.
         #[arg(long = "jetstream")]
-        jetstream_instances: Vec<String>
+        jetstream_instances: Vec<String>,
+
+        /// The point in time to start from (e.g. "2026-12-18T00:00:00Z"). Do note that Jetstream
+        /// only goes back about a day and a half. Defaults to where the last capture left off.
+        #[arg(long)]
+        from: Option<DateTime<Utc>>
     },
 
     /// Downloads the repository of an account.
@@ -83,7 +88,8 @@ async fn main() -> anyhow::Result<()> {
             max_capture_gib,
             no_text,
             stats_interval,
-            jetstream_instances
+            jetstream_instances,
+            from
         } => {
             let instances = if jetstream_instances.is_empty() {
                 jetstream::PUBLIC_INSTANCES.iter().map(|instance| instance.to_string()).collect()
@@ -97,7 +103,8 @@ async fn main() -> anyhow::Result<()> {
                 capture: !no_capture,
                 max_capture_bytes: max_capture_gib.map(|gib| (gib * BYTES_PER_GIBIBYTE) as u64),
                 include_text: !no_text,
-                stats_interval: Duration::from_secs(stats_interval)
+                stats_interval: Duration::from_secs(stats_interval),
+                start_cursor: from.map(|time| time.timestamp_micros() as u64)
             }).await
         }
 

@@ -32,7 +32,10 @@ pub struct IngestOptions {
     pub capture: bool,
     pub max_capture_bytes: Option<u64>,
     pub include_text: bool,
-    pub stats_interval: Duration
+    pub stats_interval: Duration,
+
+    /// The Jetstream cursor to start from. Overrides the cursor of the capture.
+    pub start_cursor: Option<u64>
 }
 
 pub async fn run(options: IngestOptions) -> anyhow::Result<()> {
@@ -40,7 +43,7 @@ pub async fn run(options: IngestOptions) -> anyhow::Result<()> {
         .with_context(|| format!("Could not create the data directory {}.", options.data_directory.display()))?;
 
     let mut stats = Stats::new(options.stats_interval, Some(options.data_directory.clone()));
-    let mut cursor = None;
+    let mut cursor = options.start_cursor;
 
     // Disk writes and compression happen on their own thread so that they never stall the async runtime
     let mut capture_thread = None;
@@ -50,12 +53,12 @@ pub async fn run(options: IngestOptions) -> anyhow::Result<()> {
         let capture_directory = options.data_directory.join("events");
         let (capture, resume_cursor) = Capture::open(&capture_directory, options.max_capture_bytes)?;
 
-        if let Some(resume_cursor) = resume_cursor {
+        if let (None, Some(resume_cursor)) = (cursor, resume_cursor) {
+            cursor = Some(resume_cursor);
             log::info!("Resuming the capture from cursor {resume_cursor}.");
         }
 
         let (sender, receiver) = mpsc::channel(CAPTURE_QUEUE_CAPACITY);
-        cursor = resume_cursor;
         capture_queue = Some(sender);
         capture_thread = Some(std::thread::spawn(move || write_captured_events(capture, receiver)));
     }
