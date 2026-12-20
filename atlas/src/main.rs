@@ -10,6 +10,7 @@ mod atproto;
 mod capture;
 mod ingest;
 mod jetstream;
+mod model;
 mod stats;
 mod util;
 
