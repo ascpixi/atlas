@@ -82,6 +82,15 @@ impl Capture {
         Ok(())
     }
 
+    /// Writes everything to disk.
+    pub fn flush(&mut self) -> anyhow::Result<()> {
+        if let Some(file) = &mut self.current {
+            file.encoder.flush()?;
+        }
+
+        Ok(())
+    }
+
     /// Completes the file that is currently being written. Must be called before exiting,
     /// or the last file will be discarded the next time the capture directory is opened.
     pub fn close(mut self) -> anyhow::Result<()> {
@@ -177,6 +186,39 @@ fn capture_files(directory: &Path, suffix: &str) -> anyhow::Result<Vec<String>> 
 
     names.sort();
     Ok(names)
+}
+
+/// Completes all files that weren't closed properly (e.g. because of a crash), keeping everything that
+/// can still be read. Must be called before `Capture::open`.
+pub fn salvage_interrupted_files(directory: &Path) -> anyhow::Result<()> {
+    if !directory.exists() {
+        return Ok(());
+    }
+
+    for name in capture_files(directory, PARTIAL_SUFFIX)? {
+        let partial_path = directory.join(&name);
+        let complete_path = partial_path.with_extension("");
+        let temporary_path = partial_path.with_extension("tmp");
+
+        // The end of the file is usually missing, so it's normal for this to stop with an error.
+        let reader = BufReader::new(zstd::Decoder::new(File::open(&partial_path)?)?);
+        let lines: Vec<String> = reader.lines().map_while(Result::ok).collect();
+
+        if !lines.is_empty() {
+            let mut encoder = zstd::Encoder::new(BufWriter::new(File::create(&temporary_path)?), ZSTD_LEVEL)?;
+            for line in &lines {
+                writeln!(encoder, "{line}")?;
+            }
+
+            encoder.finish()?.flush()?;
+            fs::rename(&temporary_path, &complete_path)?;
+        }
+
+        fs::remove_file(&partial_path)?;
+        log::info!("Saved {} records from the incomplete file {name}.", lines.len());
+    }
+
+    Ok(())
 }
 
 fn recover_interrupted_files(directory: &Path) -> anyhow::Result<Option<u64>> {

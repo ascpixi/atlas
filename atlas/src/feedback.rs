@@ -1,13 +1,17 @@
 use std::path::Path;
-use std::sync::mpsc;
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use parking_lot::Mutex;
 use serde::Serialize;
 
-use crate::capture::Capture;
+use crate::capture::{self, Capture};
 use crate::model::rank::Source;
+
+/// How often to write everything to disk.
+const FLUSH_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Represents a single line in the feedback log.
 #[derive(Serialize)]
@@ -70,16 +74,11 @@ impl FeedbackLog {
     /// Opens the log in `directory`. The oldest files are deleted once they take up more than
     /// `max_total_bytes`.
     pub fn open(directory: &Path, max_total_bytes: Option<u64>) -> anyhow::Result<FeedbackLog> {
-        let (mut capture, _) = Capture::open(directory, max_total_bytes)?;
-        let (sender, receiver) = mpsc::channel::<Record>();
+        capture::salvage_interrupted_files(directory)?;
 
-        let writer = std::thread::spawn(move || {
-            for record in receiver {
-                capture.write_record(record.time_us(), &record)?;
-            }
-
-            capture.close()
-        });
+        let (capture, _) = Capture::open(directory, max_total_bytes)?;
+        let (sender, receiver) = mpsc::channel();
+        let writer = std::thread::spawn(move || write_records(capture, receiver));
 
         Ok(FeedbackLog {
             queue: Mutex::new(Some(sender)),
@@ -109,5 +108,22 @@ impl FeedbackLog {
             .join()
             .expect("The feedback writer should never panic.")
             .context("Could not finish writing the feedback log.")
+    }
+}
+
+fn write_records(mut capture: Capture, queue: mpsc::Receiver<Record>) -> anyhow::Result<()> {
+    let mut flushed_at = Instant::now();
+
+    loop {
+        match queue.recv_timeout(FLUSH_INTERVAL) {
+            Ok(record) => capture.write_record(record.time_us(), &record)?,
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return capture.close()
+        }
+
+        if flushed_at.elapsed() >= FLUSH_INTERVAL {
+            capture.flush()?;
+            flushed_at = Instant::now();
+        }
     }
 }
