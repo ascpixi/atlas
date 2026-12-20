@@ -16,6 +16,7 @@ use crate::model::Model;
 use crate::util;
 
 use super::auth::Verifier;
+use super::FEED_LENGTH;
 
 /// How long someone can scroll through the same feed for.
 const SESSION_DURATION: Duration = Duration::from_secs(30 * 60);
@@ -275,6 +276,7 @@ impl AppState {
 impl Session {
     /// Returns `true` if the feed is new enough to be shown to someone else who is logged out.
     pub fn is_fresh(&self) -> bool {
-        self.created_at.elapsed() < LOGGED_OUT_FEED_DURATION
+        // If we don't have enough posts for a full feed, we've probably just started.
+        self.items.len() == FEED_LENGTH && self.created_at.elapsed() < LOGGED_OUT_FEED_DURATION
     }
 }
