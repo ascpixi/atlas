@@ -29,7 +29,7 @@ const SESSION_DURATION: Duration = Duration::from_secs(30 * 60);
 const LOGGED_OUT_FEED_DURATION: Duration = Duration::from_secs(5 * 60);
 
 /// How many previous likes to import when someone uses the feed for the first time.
-const MAX_IMPORTED_LIKES: usize = 3000;
+const MAX_IMPORTED_LIKES: usize = 500;
 
 /// How long someone has to wait for their likes to be imported. If it takes longer, they get a feed
 /// with popular posts instead.
