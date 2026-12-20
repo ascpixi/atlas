@@ -1,0 +1,20 @@
+[package]
+name = "atlas"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+bytes = "1.8.0"
+chrono = "0.4.38"
+clap = { version = "4.5.20", features = ["cargo", "derive"] }
+fern = "0.7.0"
+futures = { version = "0.3.31", features = ["io-compat"] }
+futures-util = { version = "0.3.31", features = ["io", "futures-io", "io-compat"] }
+lazy_static = "1.5.0"
+libipld = "0.16.0"
+log = "0.4.22"
+reqwest = { version = "0.12.9", features = ["json", "stream", "gzip"] }
+rs-car = "0.4.1"
+serde = { version = "1.0.214", features = ["derive"] }
+tokio = { version = "1.41.0", features = ["full"] }
+tokio-util = { version = "0.7.12", features = ["io"] }

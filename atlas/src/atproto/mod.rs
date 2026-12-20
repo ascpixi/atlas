@@ -6,6 +6,9 @@ use reqwest::{header::{ACCEPT_ENCODING, USER_AGENT}, Url};
 
 use crate::util;
 
+pub mod ipld;
+pub mod mst;
+
 #[derive(Hash, Eq, PartialEq, Clone)]
 pub struct NormalizedAtUri {
     pub did: String,

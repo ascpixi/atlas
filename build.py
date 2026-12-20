@@ -1,1 +1,0 @@
-# Builds all microservices and publishes them on GitHub Releases.
