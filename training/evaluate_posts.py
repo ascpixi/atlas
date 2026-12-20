@@ -46,22 +46,38 @@ def load_embeddings(directory: Path) -> tuple[np.ndarray, list[str], dict]:
 
 def load_likes(data: Path, author_dids: list[str]) -> Likes:
     """Loads the likes and posts from the directory written by prepare.py."""
+    likes_path = (data / "likes.parquet").as_posix()
+    posts_path = (data / "posts.parquet").as_posix()
+
     db = duckdb.connect()
-    db.execute("CREATE TABLE embedded_authors (did VARCHAR, row INTEGER)")
-    db.executemany("INSERT INTO embedded_authors VALUES (?, ?)", [(did, row) for row, did in enumerate(author_dids)])
+    db.execute(
+        "CREATE TABLE embedded_authors AS SELECT unnest($dids) AS did, unnest(range(len($dids)))::INTEGER AS row",
+        {"dids": author_dids}
+    )
+
+    # Number all users, posts, and authors, in alphabetical order
+    for column in ("liker", "post", "author"):
+        db.execute(f"""
+            CREATE TABLE {column}_ids AS
+            SELECT {column}, (row_number() OVER (ORDER BY {column}) - 1)::INTEGER AS id
+            FROM (SELECT DISTINCT {column} FROM read_parquet('{likes_path}'))
+        """)
 
     columns = db.execute(f"""
         SELECT
             likes.time_us,
-            (dense_rank() OVER (ORDER BY likes.liker) - 1)::INTEGER AS user,
-            (dense_rank() OVER (ORDER BY likes.post) - 1)::INTEGER AS post,
+            liker_ids.id AS user,
+            post_ids.id AS post,
             coalesce(embedded_authors.row, -1)::INTEGER AS author,
-            (dense_rank() OVER (ORDER BY likes.author) - 1)::INTEGER AS author_id,
+            author_ids.id AS author_id,
             coalesce(posts.is_reply::TINYINT, -1)::TINYINT AS is_reply,
             coalesce(parent_authors.row, -1)::INTEGER AS parent_author
-        FROM read_parquet('{(data / "likes.parquet").as_posix()}') AS likes
+        FROM read_parquet('{likes_path}') AS likes
+        JOIN liker_ids ON liker_ids.liker = likes.liker
+        JOIN post_ids ON post_ids.post = likes.post
+        JOIN author_ids ON author_ids.author = likes.author
         LEFT JOIN embedded_authors ON embedded_authors.did = likes.author
-        LEFT JOIN read_parquet('{(data / "posts.parquet").as_posix()}') AS posts ON posts.post = likes.post
+        LEFT JOIN read_parquet('{posts_path}') AS posts ON posts.post = likes.post
         LEFT JOIN embedded_authors AS parent_authors ON parent_authors.did = posts.parent_author
         ORDER BY likes.time_us
     """).fetchnumpy()
