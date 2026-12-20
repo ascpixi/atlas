@@ -3,21 +3,25 @@ import time
 from pathlib import Path
 import duckdb
 
-EVENT_COLUMNS = "{time_us: 'UBIGINT', did: 'VARCHAR', kind: 'VARCHAR', op: 'VARCHAR', rkey: 'VARCHAR', subject: 'VARCHAR'}"
+EVENT_COLUMNS = "{time_us: 'UBIGINT', did: 'VARCHAR', kind: 'VARCHAR', op: 'VARCHAR', rkey: 'VARCHAR', subject: 'VARCHAR', reply_parent: 'VARCHAR'}"
 
 def sql_string(text: str) -> str:
     """Quotes `text` as an SQL string literal."""
     return "'" + text.replace("'", "''") + "'"
 
 def main():
-    parser = argparse.ArgumentParser(description="Turns events captured by `atlas ingest` into a Parquet file of likes.")
+    parser = argparse.ArgumentParser(description="Turns events captured by `atlas ingest` into Parquet files of likes and posts.")
     parser.add_argument("captures", nargs="+", type=Path, help="The directories with the captured *.ndjson.zst files.")
-    parser.add_argument("--out", type=Path, default=Path("likes.parquet"))
+    parser.add_argument("--out", type=Path, default=Path("data"), help="The directory to save the Parquet files in.")
     args = parser.parse_args()
 
     files = sorted(str(file) for directory in args.captures for file in directory.glob("*.ndjson.zst"))
     if not files:
         raise SystemExit("Could not find any complete capture files in the given directories.")
+
+    args.out.mkdir(parents=True, exist_ok=True)
+    likes_path = sql_string((args.out / "likes.parquet").as_posix())
+    posts_path = sql_string((args.out / "posts.parquet").as_posix())
 
     print(f"Reading {len(files)} capture files...")
     started = time.time()
@@ -50,15 +54,31 @@ def main():
             ANTI JOIN unlikes ON likes.liker = unlikes.did AND likes.rkey = unlikes.rkey
             WHERE likes.liker <> likes.author
             ORDER BY likes.time_us
-        ) TO {sql_string(args.out.as_posix())} (FORMAT parquet, COMPRESSION zstd)
+        ) TO {likes_path} (FORMAT parquet, COMPRESSION zstd)
+    """)
+
+    # Posts CAN be edited, so we only keep the newest version of each. Do note that this doesn't
+    # include posts made before the capture started, even if we have likes for them.
+    db.execute(f"""
+        COPY (
+            SELECT DISTINCT ON (did, rkey)
+                'at://' || did || '/app.bsky.feed.post/' || rkey AS post,
+                reply_parent IS NOT NULL AS is_reply,
+                nullif(split_part(reply_parent, '/', 3), '') AS parent_author
+            FROM events
+            WHERE kind = 'post' AND op IN ('create', 'update')
+            ORDER BY did, rkey, time_us DESC
+        ) TO {posts_path} (FORMAT parquet, COMPRESSION zstd)
     """)
 
     count, first, last = db.execute(f"""
         SELECT count(*), make_timestamp(min(time_us)::BIGINT), make_timestamp(max(time_us)::BIGINT)
-        FROM {sql_string(args.out.as_posix())}
+        FROM {likes_path}
     """).fetchone()
 
-    print(f"Wrote {count:,} likes from {first} to {last} UTC to {args.out} in {time.time() - started:.0f}s.")
+    posts, replies = db.execute(f"SELECT count(*), count(*) FILTER (WHERE is_reply) FROM {posts_path}").fetchone()
+
+    print(f"Wrote {count:,} likes from {first} to {last} UTC, and {posts:,} posts ({replies:,} replies) to {args.out} in {time.time() - started:.0f}s.")
 
 if __name__ == "__main__":
     main()

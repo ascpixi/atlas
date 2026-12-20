@@ -9,11 +9,15 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from feed import FeedOptions, blend
+
 MICROSECONDS_PER_HOUR = 3_600_000_000
 
 K_VALUES = (50, 200, 1000) # We check how many of the right posts made it into the top 50, 200, and 1000
 
-METHODS = ("likers", "author", "likers+author", "popularity", "repeat")
+METHODS = ("likers", "author", "likers+author", "popularity", "repeat", "feed")
+
+FEED_EVALUATION_LENGTH = 200
 
 @dataclass
 class Likes:
@@ -25,13 +29,23 @@ class Likes:
     # The index of the post's author in the embeddings, or -1 if they don't have one
     author: np.ndarray
 
+    # The ID of the post's author. Unlike `author`, this is never -1.
+    author_id: np.ndarray
+
+    # 1 if the post is a reply, 0 if it isn't, -1 if it's from before the capture and we don't know.
+    is_reply: np.ndarray
+
+    # The index of the author being replied to in the embeddings, or -1 if there isn't one.
+    parent_author: np.ndarray
+
 def load_embeddings(directory: Path) -> tuple[np.ndarray, list[str], dict]:
     meta = json.loads((directory / "meta.json").read_text(encoding="utf-8"))
     dids = (directory / "authors.txt").read_text(encoding="utf-8").split()
     vectors = np.fromfile(directory / "authors.f16", dtype="<f2").reshape(len(dids), meta["dim"])
     return vectors.astype(np.float32), dids, meta
 
-def load_likes(path: Path, author_dids: list[str]) -> Likes:
+def load_likes(data: Path, author_dids: list[str]) -> Likes:
+    """Loads the likes and posts from the directory written by prepare.py."""
     db = duckdb.connect()
     db.execute("CREATE TABLE embedded_authors (did VARCHAR, row INTEGER)")
     db.executemany("INSERT INTO embedded_authors VALUES (?, ?)", [(did, row) for row, did in enumerate(author_dids)])
@@ -41,13 +55,26 @@ def load_likes(path: Path, author_dids: list[str]) -> Likes:
             likes.time_us,
             (dense_rank() OVER (ORDER BY likes.liker) - 1)::INTEGER AS user,
             (dense_rank() OVER (ORDER BY likes.post) - 1)::INTEGER AS post,
-            coalesce(embedded_authors.row, -1)::INTEGER AS author
-        FROM read_parquet('{path.as_posix()}') AS likes
+            coalesce(embedded_authors.row, -1)::INTEGER AS author,
+            (dense_rank() OVER (ORDER BY likes.author) - 1)::INTEGER AS author_id,
+            coalesce(posts.is_reply::TINYINT, -1)::TINYINT AS is_reply,
+            coalesce(parent_authors.row, -1)::INTEGER AS parent_author
+        FROM read_parquet('{(data / "likes.parquet").as_posix()}') AS likes
         LEFT JOIN embedded_authors ON embedded_authors.did = likes.author
+        LEFT JOIN read_parquet('{(data / "posts.parquet").as_posix()}') AS posts ON posts.post = likes.post
+        LEFT JOIN embedded_authors AS parent_authors ON parent_authors.did = posts.parent_author
         ORDER BY likes.time_us
     """).fetchnumpy()
 
-    return Likes(columns["time_us"], columns["user"], columns["post"], columns["author"])
+    return Likes(
+        columns["time_us"],
+        columns["user"],
+        columns["post"],
+        columns["author"],
+        columns["author_id"],
+        columns["is_reply"],
+        columns["parent_author"]
+    )
 
 
 def index_at(likes: Likes, time_us: int) -> int:
@@ -85,6 +112,11 @@ class Candidates:
     like_counts: np.ndarray
     authors: np.ndarray
 
+    # These are the same as in `Likes`.
+    author_ids: np.ndarray
+    is_reply: np.ndarray
+    parent_authors: np.ndarray
+
     # Maps post IDs to indices into `posts`, or -1 if the post is not a candidate
     index_of: np.ndarray
 
@@ -96,10 +128,21 @@ def find_candidates(likes: Likes, start: int, end: int, min_likes: int, post_cou
     index_of = np.full(post_count, -1, dtype=np.int64)
     index_of[posts] = np.arange(len(posts))
 
-    authors = np.full(post_count, -1, dtype=np.int64)
-    authors[likes.post] = likes.author
+    def per_post(values: np.ndarray) -> np.ndarray:
+        """Converts an array with one item per like to one with one item per candidate."""
+        by_post = np.full(post_count, -1, dtype=np.int64)
+        by_post[likes.post] = values
+        return by_post[posts]
 
-    return Candidates(posts, like_counts[posts], authors[posts], index_of)
+    return Candidates(
+        posts=posts,
+        like_counts=like_counts[posts],
+        authors=per_post(likes.author),
+        author_ids=per_post(likes.author_id),
+        is_reply=per_post(likes.is_reply),
+        parent_authors=per_post(likes.parent_author),
+        index_of=index_of
+    )
 
 def post_vectors(likes: Likes, start: int, end: int, candidates: Candidates, users: torch.Tensor, embeddings: torch.Tensor) -> dict[str, torch.Tensor]:
     """
@@ -137,6 +180,7 @@ def evaluate_snapshot(likes: Likes, snapshot_us: int, embeddings: torch.Tensor, 
     Goes back in time to `snapshot_us`, and tries to guess which posts the users will like in the
     next `horizon_hours` hours, using only the likes we would've known about back then.
     """
+    feed_options = FeedOptions(out_of_network_share=args.out_of_network_share, length=FEED_EVALUATION_LENGTH)
     device = embeddings.device
     user_count = int(likes.user.max()) + 1
     post_count = int(likes.post.max()) + 1
@@ -150,6 +194,8 @@ def evaluate_snapshot(likes: Likes, snapshot_us: int, embeddings: torch.Tensor, 
     vectors = post_vectors(likes, window_start, snapshot, candidates, users, embeddings)
     popularity = torch.from_numpy(np.log(candidates.like_counts)).float().to(device)
     candidate_authors = torch.from_numpy(candidates.authors).to(device)
+    candidate_is_reply = torch.from_numpy(candidates.is_reply).to(device)
+    candidate_parent_authors = torch.from_numpy(candidates.parent_authors).to(device)
 
     # How many likes each user had before the snapshot. If it's too few, we don't really know
     # what they like yet, so we skip them.
@@ -208,16 +254,36 @@ def evaluate_snapshot(likes: Likes, snapshot_us: int, embeddings: torch.Tensor, 
         candidate_author_counts = author_counts[:, candidate_authors + 1]
         in_network = candidate_author_counts > 0
 
+        # A reply doesn't make much sense without the post it replies to, so we only allow them if
+        # the user likes both authors. That way, they can follow conversations of people they know.
+        replies_to_liked_author = author_counts[:, candidate_parent_authors + 1] > 0
+        eligible = (candidate_is_reply != 1) | (in_network & replies_to_liked_author)
+
         user_rows = users[torch.from_numpy(chunk).to(device).long()].half()
         scores = {method: user_rows @ vectors[method].T for method in ("likers", "author", "likers+author")}
         scores["popularity"] = popularity.expand(rows, -1).clone()
         scores["repeat"] = candidate_author_counts * 1000 + popularity
+
+        feed_length = FEED_EVALUATION_LENGTH
+        eligible_in_network = in_network & eligible & ~already_liked
+        eligible_out_of_network = ~in_network & eligible & ~already_liked
+        in_network_ranked = scores["repeat"].masked_fill(~eligible_in_network, float("-inf")).topk(feed_length, dim=1)
+        out_of_network_ranked = scores["likers"].float().masked_fill(~eligible_out_of_network, float("-inf")).topk(feed_length, dim=1)
+
+        feeds = []
+        for row in range(rows):
+            in_network_list = in_network_ranked.indices[row][in_network_ranked.values[row].isfinite()].tolist()
+            out_of_network_list = out_of_network_ranked.indices[row][out_of_network_ranked.values[row].isfinite()].tolist()
+            feeds.append(blend(in_network_list, out_of_network_list, candidates.author_ids, feed_options))
 
         relevant_all = [relevant_by_user[user] for user in chunk.tolist()]
         relevant_out_of_network = []
         for row, wanted in enumerate(relevant_all):
             in_network_posts = set(torch.nonzero(in_network[row]).flatten().tolist()) if wanted else set()
             relevant_out_of_network.append(wanted - in_network_posts)
+
+        for k in K_VALUES:
+            recalls["feed"]["all"][k] += recall_per_user(feeds, relevant_all, k) if k <= feed_length else []
 
         for method, method_scores in scores.items():
             method_scores = method_scores.float().masked_fill(already_liked, float("-inf"))
@@ -233,19 +299,20 @@ def evaluate_snapshot(likes: Likes, snapshot_us: int, embeddings: torch.Tensor, 
         "users": len(chosen),
         "coverage": float(coverage),
         "recall": {
-            method: {scope: {k: float(np.mean(values)) for k, values in by_k.items()} for scope, by_k in by_scope.items()}
+            method: {scope: {k: float(np.mean(values)) if values else float("nan") for k, values in by_k.items()} for scope, by_k in by_scope.items()}
             for method, by_scope in recalls.items()
         }
     }
 
-def recall_per_user(top: torch.Tensor, relevant: list[set[int]], k: int) -> list[float]:
+def recall_per_user(top: torch.Tensor | list[list[int]], relevant: list[set[int]], k: int) -> list[float]:
     """
     Returns how many of the relevant posts made it into the top `k`, for each user.
     Users without any relevant posts are skipped.
     """
+    rows = top.tolist() if isinstance(top, torch.Tensor) else top
     return [
-        len(set(row[:k].tolist()) & wanted) / len(wanted)
-        for row, wanted in zip(top, relevant)
+        len(set(row[:k]) & wanted) / len(wanted)
+        for row, wanted in zip(rows, relevant)
         if wanted
     ]
 
@@ -261,12 +328,15 @@ def print_snapshot(snapshot_us: int, result: dict):
 
     for method in METHODS:
         by_scope = result["recall"][method]
-        values = "".join(f"{by_scope[scope][k]:<10.3f}" for scope in ("all", "out-of-network") for k in K_VALUES)
+        values = "".join(format_recall(by_scope[scope][k]) for scope in ("all", "out-of-network") for k in K_VALUES)
         print(f"  {method:<15}{values}")
+
+def format_recall(value: float) -> str:
+    return f"{'-':<10}" if np.isnan(value) else f"{value:<10.3f}"
 
 def main():
     parser = argparse.ArgumentParser(description="Checks how well the embeddings trained by train.py can pick posts.")
-    parser.add_argument("likes", type=Path, help="The Parquet file written by prepare.py.")
+    parser.add_argument("data", type=Path, help="The directory written by prepare.py.")
     parser.add_argument("embeddings", type=Path, help="The directory written by train.py.")
     parser.add_argument("--snapshots", type=int, default=4, help="How many points in time to test at.")
     parser.add_argument("--window-hours", type=float, default=24)
@@ -275,6 +345,7 @@ def main():
     parser.add_argument("--min-history", type=int, default=3)
     parser.add_argument("--eval-users", type=int, default=10_000)
     parser.add_argument("--eval-chunk", type=int, default=32, help="How many users to test at once. Lower this if you run out of GPU memory.")
+    parser.add_argument("--out-of-network-share", type=float, default=0.5, help="How much of the feed should be out-of-network, from 0 to 1.")
     parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args()
 
@@ -283,7 +354,7 @@ def main():
 
     started = time.time()
     vectors, author_dids, meta = load_embeddings(args.embeddings)
-    likes = load_likes(args.likes, author_dids)
+    likes = load_likes(args.data, author_dids)
     embeddings = torch.from_numpy(vectors).to(device)
     print(f"Loaded {len(likes.user):,} likes and {len(author_dids):,} author embeddings in {time.time() - started:.0f}s.")
 
