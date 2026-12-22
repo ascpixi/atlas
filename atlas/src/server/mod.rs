@@ -80,7 +80,10 @@ pub async fn run(options: ServeOptions) -> anyhow::Result<()> {
     let data_directory = ingest_options.data_directory.clone();
     let window_start_us = util::now_us().saturating_sub(options.window.as_micros() as u64);
 
-    let mut model = Model::new(embeddings.clone(), options.window);
+    let distrusted_path = data_directory.join("distrusted.json.zst");
+    let distrusted = util::load_compressed(&distrusted_path)?;
+
+    let mut model = Model::new(embeddings.clone(), options.window, distrusted);
     let last_event_us = replay_captured_events(&mut model, &data_directory.join("events"), window_start_us)?;
 
     // Jetstream sends us everything that happened after the last captured event.
@@ -119,7 +122,8 @@ pub async fn run(options: ServeOptions) -> anyhow::Result<()> {
             length: FEED_LENGTH
         },
         subscribers_path,
-        content_path
+        content_path,
+        distrusted_path
     });
 
     let listener = tokio::net::TcpListener::bind(options.listen)
@@ -151,12 +155,14 @@ pub async fn run(options: ServeOptions) -> anyhow::Result<()> {
 
     let save_result = state.save_subscribers();
     let save_content_result = state.save_content();
+    let save_distrusted_result = state.save_distrusted();
     let feedback_result = state.feedback.close();
 
     server_result.context("The server failed.")?;
     ingest_result?;
     save_result.context("Could not save the subscribers.")?;
     save_content_result.context("Could not save the content of posts.")?;
+    save_distrusted_result.context("Could not save the distrusted accounts.")?;
     feedback_result
 }
 

@@ -82,7 +82,8 @@ pub struct AppState {
     pub dev: bool,
     pub rank: RankOptions,
     pub subscribers_path: PathBuf,
-    pub content_path: PathBuf
+    pub content_path: PathBuf,
+    pub distrusted_path: PathBuf
 }
 
 impl AppState {
@@ -134,6 +135,10 @@ impl AppState {
             log::error!("Could not save the content of posts: {err:#}");
         }
 
+        if let Err(err) = self.save_distrusted() {
+            log::error!("Could not save the distrusted accounts: {err:#}");
+        }
+
         log::info!(
             "The model has {} accounts and {} posts, {} of which can be recommended. We know the content of {read_posts} posts.",
             size.accounts,
@@ -145,6 +150,11 @@ impl AppState {
     pub fn save_subscribers(&self) -> anyhow::Result<()> {
         let json = serde_json::to_vec(&*self.subscribers.lock())?;
         util::save_compressed(&self.subscribers_path, &json)
+    }
+
+    pub fn save_distrusted(&self) -> anyhow::Result<()> {
+        let json = serde_json::to_vec(self.model.read().distrusted())?;
+        util::save_compressed(&self.distrusted_path, &json)
     }
 
     pub fn save_content(&self) -> anyhow::Result<()> {

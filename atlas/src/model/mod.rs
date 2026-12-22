@@ -5,12 +5,14 @@ use std::time::Duration;
 
 use foldhash::{HashMap, HashSet};
 use hashbrown::HashTable;
+use serde::{Deserialize, Serialize};
 
 use crate::atproto::{AtUri, POST_COLLECTION};
 use crate::jetstream::{Event, EventKind, Operation};
 
 pub mod did;
 pub mod embeddings;
+mod like_window;
 pub mod pool;
 pub mod rank;
 pub mod rerank;
@@ -20,6 +22,7 @@ pub mod vector;
 
 use did::{Did, DidRef};
 use embeddings::Embeddings;
+use like_window::LikeWindow;
 use pool::{VectorId, VectorPool};
 
 pub const DIMENSIONS: usize = 64;
@@ -35,6 +38,23 @@ const ACTOR_RETENTION_WINDOWS: u64 = 3;
 /// Clients can choose any record key they want, so some posts claim to be from the future.
 /// We ignore the ones that are further ahead than this.
 const MAX_CLOCK_SKEW_US: u64 = 10 * 60 * 1_000_000;
+
+/// The number of bytes for the recent likes rolling window. A value that's too low means that we don't effectively
+/// guard against scripters inflating their likes (see like_window.rs), and a value that's too high means that
+/// we use up too much memory.
+const LIKE_WINDOW_BYTES: usize = 32 * 1024 * 1024; // 32MiB
+
+/// The number of duplicated likes we allow before like-striking a user (ignoring their likes for 24hrs).
+/// There are technically some legit clients out there that can emit two like events without an un-like event,
+/// so this is a threshold to only detect the scripters. We don't count the duplicates either way!
+const DUPED_LIKES_PER_STRIKE: u8 = 5;
+
+/// After this many like-strikes, the likes of an account stop counting towards posts for `LONG_DISTRUST_US`.
+const MAX_STRIKES: u8 = 3;
+
+/// How long the likes of an account stop counting once it has `MAX_STRIKES` strikes, in microseconds.
+/// This is also how long we remember a strike.
+const LONG_DISTRUST_US: u64 = 30 * 24 * 60 * 60 * 1_000_000;
 
 /// Returns what to multiply all previous likes by when a new one comes in.
 pub fn like_decay() -> f32 {
@@ -75,7 +95,12 @@ struct Actor {
 impl Actor {
     /// Returns the placeholder for an account we forgot about, whose ID can be reused.
     fn free() -> Actor {
-        Actor { did: Did::Other("".into()), embedding_row: None, interests: None, last_active_us: 0 }
+        Actor {
+            did: Did::Other("".into()),
+            embedding_row: None,
+            interests: None,
+            last_active_us: 0
+        }
     }
 
     fn is_free(&self) -> bool {
@@ -128,6 +153,20 @@ enum Likers {
     Sum(VectorId)
 }
 
+/// Describes a user whose likes aren't counted towards our totals. Users can get a LikeDistrust if they
+/// somehow emit a lot of duplicated likes, which suggests intentional inflation.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LikeDistrust {
+    /// How many strikes the account has.
+    pub strikes: u8,
+
+    /// When the account got its latest strike, as a Unix timestamp in microseconds.
+    pub last_strike_us: u64,
+
+    /// When its likes count again, as a Unix timestamp in microseconds.
+    pub until_us: u64
+}
+
 pub struct Post {
     pub likes: u32,
     reply: PackedReply,
@@ -162,6 +201,14 @@ pub struct Model {
     /// Recently deleted posts.
     deleted: HashSet<PostKey>,
 
+    /// The likes we counted most recently.
+    recent_likes: LikeWindow,
+
+    /// Users whose likes don't count towards posts, by DID.
+    // We COULD make the key a Did but we would have to implement Hash for it and we get strings as input anyways
+    // There's not a lot of these, so memory savings would be pretty minimal
+    distrusted: HashMap<String, LikeDistrust>,
+
     /// Who each recent reply is replying to. This is separate from `posts`, since those only
     /// include posts that have been liked at least once.
     replies: HashMap<PostKey, Option<ActorId>>,
@@ -172,7 +219,7 @@ pub struct Model {
 }
 
 impl Model {
-    pub fn new(embeddings: Arc<Embeddings>, window: Duration) -> Model {
+    pub fn new(embeddings: Arc<Embeddings>, window: Duration, distrusted: HashMap<String, LikeDistrust>) -> Model {
         Model {
             embeddings,
             vectors: VectorPool::default(),
@@ -183,6 +230,8 @@ impl Model {
             free_actor_ids: Vec::new(),
             posts: HashMap::default(),
             deleted: HashSet::default(),
+            recent_likes: LikeWindow::with_budget(LIKE_WINDOW_BYTES),
+            distrusted,
             replies: HashMap::default(),
             now_us: 0
         }
@@ -198,9 +247,11 @@ impl Model {
         match (event.kind, event.op) {
             (EventKind::Like, Operation::Create) => {
                 if let Some(subject) = &event.subject {
-                    self.apply_like(&event.did, subject, event.time_us);
+                    self.apply_like(&event.did, &event.rkey, subject, event.time_us);
                 }
             }
+
+            (EventKind::Like, Operation::Delete) => self.remove_like(&event.did, &event.rkey),
 
             (EventKind::Post, Operation::Create | Operation::Update) => self.apply_post(event),
             (EventKind::Post, Operation::Delete) => self.remove_post(&event.did, &event.rkey, event.time_us),
@@ -208,7 +259,7 @@ impl Model {
         }
     }
 
-    fn apply_like(&mut self, liker_did: &str, subject: &str, time_us: u64) {
+    fn apply_like(&mut self, liker_did: &str, rkey: &str, subject: &str, time_us: u64) {
         let Some(uri) = AtUri::parse(subject) else {
             return;
         };
@@ -219,6 +270,10 @@ impl Model {
 
         let liker = self.intern(liker_did, time_us);
         let author = self.intern(&uri.authority, time_us);
+
+        if liker == author {
+            return; // we don't care about self-likes!
+        }
 
         // First, move the interests of the liker towards the author.
         if let Some(row) = self.actors[author as usize].embedding_row {
@@ -242,6 +297,20 @@ impl Model {
         // Then, move the post towards the liker.
         let key = PostKey { author, tid };
         if self.deleted.contains(&key) {
+            return;
+        }
+
+        if self.ignores_likes_of(liker_did, time_us) {
+            return;
+        }
+
+        let record = self.did_hasher.hash_one((liker_did, rkey));
+        let outcome = self.recent_likes.like(liker, key, record);
+        if outcome.dupes() == DUPED_LIKES_PER_STRIKE {
+            self.distrust(liker_did, time_us);
+        }
+
+        if !outcome.counts() {
             return;
         }
 
@@ -311,6 +380,70 @@ impl Model {
         if let Some(post) = self.posts.get_mut(&key) {
             post.reply = PackedReply::new(Reply::To(parent_author));
         }
+    }
+
+    /// Registers an un-like.
+    fn remove_like(&mut self, liker_did: &str, rkey: &str) {
+        let Some(liker) = self.actor_id(liker_did) else {
+            return;
+        };
+
+        let record = self.did_hasher.hash_one((liker_did, rkey));
+        let Some(key) = self.recent_likes.unlike(liker, record) else {
+            return;
+        };
+
+        // The interests of the liker may have moved a little since the like, so this doesn't take
+        // back *exactly* what the like added, but the like window is small so the difference doesn't really matter.
+        let liker_vector = self.normalized_interests(liker);
+
+        let Some(post) = self.posts.get_mut(&key) else {
+            return;
+        };
+
+        if post.likes <= 1 {
+            if let Some(post) = self.posts.remove(&key) {
+                self.free_likers(post.likers);
+            }
+
+            return;
+        }
+
+        post.likes -= 1;
+        if let (Likers::Sum(sum), Some(liker_vector)) = (post.likers, liker_vector) {
+            vector::add_scaled(self.vectors.get_mut(sum), &liker_vector, -1.0);
+        }
+    }
+
+    fn ignores_likes_of(&self, did: &str, time_us: u64) -> bool {
+        self.distrusted.get(did).is_some_and(|distrust| distrust.until_us > time_us)
+    }
+
+    /// Gives an account a like-strike for creating too many duplicate likes. See LikeDistrust for more information.
+    fn distrust(&mut self, did: &str, time_us: u64) {
+        let window_us = self.window_us;
+        let distrust = self.distrusted.entry(did.to_string()).or_default();
+
+        if time_us.saturating_sub(distrust.last_strike_us) > LONG_DISTRUST_US {
+            distrust.strikes = 0;
+        }
+
+        distrust.strikes = distrust.strikes.saturating_add(1);
+        distrust.last_strike_us = time_us;
+
+        let duration_us = if distrust.strikes >= MAX_STRIKES { LONG_DISTRUST_US } else { window_us };
+        distrust.until_us = time_us + duration_us;
+
+        log::info!(
+            "{did} created {DUPED_LIKES_PER_STRIKE} duped likes; ignoring likes for {} hours (strike {}).",
+            duration_us / 3_600_000_000,
+            distrust.strikes
+        );
+    }
+
+    /// Returns like-striked users.
+    pub fn distrusted(&self) -> &HashMap<String, LikeDistrust> {
+        &self.distrusted
     }
 
     fn remove_post(&mut self, did: &str, rkey: &str, time_us: u64) {
@@ -404,6 +537,11 @@ impl Model {
 
         self.replies.retain(|key, _| tid::timestamp_us(key.tid) >= post_cutoff_us);
         self.deleted.retain(|key| tid::timestamp_us(key.tid) >= post_cutoff_us);
+
+        let now_us = self.now_us;
+        self.distrusted.retain(|_, distrust| {
+            distrust.until_us > now_us || now_us.saturating_sub(distrust.last_strike_us) <= LONG_DISTRUST_US
+        });
 
         let actor_cutoff_us = self.now_us.saturating_sub(self.window_us * ACTOR_RETENTION_WINDOWS);
         for (id, actor) in self.actors.iter_mut().enumerate() {
